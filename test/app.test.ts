@@ -1356,6 +1356,7 @@ describe("daemon", () => {
     expect(reasoning.json()).toEqual({ level: "high" });
     expect(detail.json().settings.model).toEqual({ provider: second.provider, id: second.id });
     expect(detail.json().cursor).toBeGreaterThan(0); // Model settings are broadcast to other clients.
+    expect(defaultDetail.statusCode).toBe(200);
     expect(defaultDetail.json().settings).toEqual({
       model: { provider: second.provider, id: second.id },
       reasoningLevel: "high",
@@ -2022,6 +2023,7 @@ function fakeModelRuntime(models: Array<{ provider: string; id: string; name: st
     getProvider: (provider: string) => ({ name: provider }),
     getModel: (provider: string, id: string) => models.find((model) => model.provider === provider && model.id === id),
     hasConfiguredAuth: () => true,
+    getRegisteredProviderConfig: () => undefined,
   } as unknown as ModelRuntime;
 }
 
