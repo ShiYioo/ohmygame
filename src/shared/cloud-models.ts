@@ -43,7 +43,21 @@ export interface CloudQuota {
   personal: QuotaBalance;
 }
 export interface CloudQuotaSnapshot { userId: string; quotas: CloudQuota[]; fetchedAt: string }
-export const SUBSCRIPTION_PROVIDER = "ohmygame-subscription";
+// Keep the existing persisted provider ID so saved conversations retain their models.
+export const CLOUD_CHAT_PROVIDER = "ohmygame-subscription";
+export type CloudChatFunding = "subscription" | "wallet";
+export interface CloudChatModel {
+  id: string;
+  multiplier?: string;
+  context_window?: number;
+  max_output_tokens?: number;
+}
+export interface CloudWalletSnapshot {
+  balance: number;
+  spend: number;
+  currency: "USD";
+  rangeDays: number;
+}
 
 export interface CloudSubscriptionSnapshot {
   account_status: "active" | "unavailable";
@@ -65,7 +79,7 @@ export interface CloudSubscriptionSnapshot {
     expires_at?: number;
     five_hour?: { used_percent: number; resets_at: number; exhausted: boolean };
     weekly?: { used_percent: number; resets_at: number; exhausted: boolean };
-    models: Array<{ id: string; multiplier: string; context_window?: number; max_output_tokens?: number }>;
+    models: Array<CloudChatModel & { multiplier: string }>;
   };
 }
 /** Active access can expire while the desktop still has a snapshot. */

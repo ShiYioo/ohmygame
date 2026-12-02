@@ -122,7 +122,9 @@ import { customModelCatalog } from "./custom-model-capabilities.js";
 import { CUSTOM_IMAGE_MODEL_APIS, MEDIA_MODEL_USAGES, NO_TEXT_MODEL } from "../shared/contracts.js";
 import { Model3DGenerationError, type Model3DGenerator } from "./model3d.js";
 import { CloudModelsClient } from "./cloud-models.js";
-import { SUBSCRIPTION_PROVIDER, registerSubscriptionProvider, syncSubscriptionProvider } from "./subscription-chat.js";
+import { registerCloudChatProvider, syncCloudChatProvider } from "./cloud-chat.js";
+import { CloudFundingSettings } from "./cloud-funding-settings.js";
+import { CLOUD_CHAT_PROVIDER, type CloudChatFunding } from "../shared/cloud-models.js";
 import { MeshyProvider } from "./meshy-provider.js";
 import { MediaProviderKeyStore } from "./media-provider-settings.js";
 import { TripoProvider } from "./tripo-provider.js";
@@ -676,7 +678,7 @@ export function createApp(options: AppOptions = {}) {
   };
   const examples = new ExampleStore(options.examplesDirectory, dataDirectory, options.preparedExamplesDirectory);
   const localPublisher = options.localDebug ? new LocalPublisher() : undefined;
-  const cloudModels = new CloudModelsClient(options.cloudApiUrl ?? options.publishApiUrl ?? process.env.CLOUD_API_URL ?? process.env.PUBLISH_API_URL ?? "http://127.0.0.1:43130", options.cloudFetch);
+  const cloudModels = new CloudModelsClient(options.cloudApiUrl ?? options.publishApiUrl ?? process.env.CLOUD_API_URL ?? process.env.PUBLISH_API_URL ?? "http://127.0.0.1:43130", options.cloudFetch, undefined, new CloudFundingSettings(dataDirectory));
   const publisher = localPublisher ?? new RemotePublisher({
     apiUrl: options.publishApiUrl ?? process.env.CLOUD_API_URL ?? process.env.PUBLISH_API_URL ?? "http://127.0.0.1:43130",
     fetch: options.publishFetch,
@@ -761,7 +763,7 @@ export function createApp(options: AppOptions = {}) {
   const availableModel = async (provider: string, id: string) => {
     if (!providerEnabled(provider)) return undefined;
     const runtime = await getModelRuntime();
-    if (provider === SUBSCRIPTION_PROVIDER) await syncSubscriptionProvider(runtime, cloudModels);
+    if (provider === CLOUD_CHAT_PROVIDER) await syncCloudChatProvider(runtime, cloudModels);
     return resolveModel(runtime, (await runtime.getAvailable(provider)).find((model) => model.id === id));
   };
   // What canvas text, project names, game ideas and plugins answer with: Pi's
@@ -769,7 +771,7 @@ export function createApp(options: AppOptions = {}) {
   const textModels = new TextModels({
     runtime: getModelRuntime,
     piModels: async (runtime) => resolveModels(runtime, (await runtime.getAvailable()).filter((model) =>
-      model.provider !== SUBSCRIPTION_PROVIDER && providerEnabled(model.provider)))
+      model.provider !== CLOUD_CHAT_PROVIDER && providerEnabled(model.provider)))
       .filter((model) => providerModelSettings.isVisible(model)),
     piDefault: () => configuredDefaultModel(dataDirectory, piAgentDirectory),
     // Either field set by the project makes the default its own; the other may come from the app's.
@@ -1447,7 +1449,7 @@ export function createApp(options: AppOptions = {}) {
       if (isAgentRuntimeId(selected.provider)) return createNativeSession(project, conversation, selected.provider, selected.id);
       const modelRuntime = await getModelRuntime();
       if (!providerEnabled(selected.provider)) throw new Error(`Provider ${selected.provider} is disabled. Enable it in Settings to continue.`);
-      if (selected.provider === SUBSCRIPTION_PROVIDER) await syncSubscriptionProvider(modelRuntime, cloudModels);
+      if (selected.provider === CLOUD_CHAT_PROVIDER) await syncCloudChatProvider(modelRuntime, cloudModels);
       const model = resolveModel(modelRuntime, modelRuntime.getModel(selected.provider, selected.id));
       if (!model || !modelRuntime.hasConfiguredAuth(selected.provider)) {
         throw new Error(`The selected model ${selected.provider}/${selected.id} is not available`);
@@ -4335,12 +4337,12 @@ export function createApp(options: AppOptions = {}) {
     if (!isAccountProfileIds(profiles)) return reply.code(400).send({ error: "Invalid account profile selections" });
     for (const runtime of ACCOUNT_RUNTIME_IDS) if (profiles[runtime]) profiles[runtime] = agentRuntimes.settings.resolveProfileId(runtime, profiles[runtime]);
     const runtime = await getModelRuntime();
-    const subscription = request.query.runtimes === "1" ? cloudModels.subscriptionCatalog() : undefined;
-    if (subscription) registerSubscriptionProvider(runtime, cloudModels, subscription.snapshot);
+    const cloudChat = request.query.runtimes === "1" ? await cloudModels.chatCatalog() : undefined;
+    if (cloudChat) registerCloudChatProvider(runtime, cloudModels, cloudChat.models);
     const loadingProviders = catalogRefresh.schedule(runtime);
-    if (subscription?.loading) loadingProviders.push(SUBSCRIPTION_PROVIDER);
+    if (cloudChat?.loading) loadingProviders.push(CLOUD_CHAT_PROVIDER);
     const available = resolveModels(runtime, (await runtime.getAvailable()).filter((model) =>
-      providerEnabled(model.provider) && (model.provider !== SUBSCRIPTION_PROVIDER || request.query.runtimes === "1")));
+      providerEnabled(model.provider) && (model.provider !== CLOUD_CHAT_PROVIDER || request.query.runtimes === "1")));
     const models = available.filter((model) => providerModelSettings.isVisible(model));
     const hidden = available.filter((model) => !providerModelSettings.isVisible(model));
     const defaultModel = findAgentModel(models, configuredDefaultModel(dataDirectory, piAgentDirectory));
@@ -4360,8 +4362,8 @@ export function createApp(options: AppOptions = {}) {
     // What answers outside a conversation by default, as TextModels chooses it without a project.
     const textDefault = request.query.runtimes === "1"
       ? (nativeDefault?.standalone ? nativeDefault : undefined)
-        ?? (defaultModel?.provider === SUBSCRIPTION_PROVIDER ? undefined : defaultModel)
-        ?? models.find((model) => model.provider !== SUBSCRIPTION_PROVIDER)
+        ?? (defaultModel?.provider === CLOUD_CHAT_PROVIDER ? undefined : defaultModel)
+        ?? models.find((model) => model.provider !== CLOUD_CHAT_PROVIDER)
         ?? agents.models.find((model) => model.standalone)
       : undefined;
     return {
@@ -4590,6 +4592,26 @@ export function createApp(options: AppOptions = {}) {
     reply.header("Cache-Control", "no-store");
     return cloudModels.subscription(request.query.refresh === "1", request.query.userId);
   });
+  app.get<{ Querystring: { userId?: string } }>("/cloud/wallet", async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    return request.query.userId ? cloudModels.wallet(request.query.userId) : reply.code(400).send({ error: "Specify the Cloud account." });
+  });
+  app.get<{ Querystring: { userId?: string } }>("/cloud/chat-funding", async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    if (!request.query.userId) return reply.code(400).send({ error: "Specify the Cloud account." });
+    return { funding: await cloudModels.chatFunding(request.query.userId) };
+  });
+  app.put<{ Body: { userId: string; funding: CloudChatFunding } }>("/cloud/chat-funding", {
+    schema: { body: { type: "object", required: ["userId", "funding"], additionalProperties: false, properties: {
+      userId: { type: "string", minLength: 1, maxLength: 128 },
+      funding: { type: "string", enum: ["subscription", "wallet"] },
+    } } },
+  }, async (request, reply) => {
+    if (!await cloudModels.setChatFunding(request.body.userId, request.body.funding)) {
+      return reply.code(409).send({ error: "The signed-in Cloud account changed." });
+    }
+    return reply.code(204).send();
+  });
   app.get("/cloud/jobs", async (_request, reply) => {
     try { return await cloudModels.jobs(); }
     catch (cause) { if (cause instanceof Model3DGenerationError) return reply.code(cause.statusCode).send({ error: cause.message }); throw cause; }
@@ -4710,8 +4732,8 @@ export function createApp(options: AppOptions = {}) {
   // the saved default, Pi's preferred model, then the first coding agent's.
   async function defaultPiModel(): Promise<RuntimeModel | undefined> {
     const runtime = await getModelRuntime();
-    const subscription = cloudModels.subscriptionCatalog();
-    registerSubscriptionProvider(runtime, cloudModels, subscription.snapshot);
+    const catalog = await cloudModels.chatCatalog();
+    registerCloudChatProvider(runtime, cloudModels, catalog.models);
     return preferredAgentModel(
       resolveModels(runtime, (await runtime.getAvailable()).filter((model) => providerEnabled(model.provider) && providerModelSettings.isVisible(model))),
       undefined,

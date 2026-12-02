@@ -25,10 +25,10 @@ import { ExternalAgentsSettings } from "./external-agents-settings.js";
 import { readNotificationSettings, setNotificationSettings, useNotificationPermission, type NotificationSettings as NotificationPreferences } from "./agent-notifications.js";
 import { language, readLanguagePreference, setLanguagePreference, t, type LanguagePreference } from "./i18n.js";
 import { ChangelogPanel } from "./changelog-panel.js";
-import { exportDiagnostics, getCloudSubscription, getProjectLocation, listPluginThemes, notifyAgentModelsChanged, setProjectLocation } from "./api.js";
-import { hasActiveCloudSubscription, type CloudSubscriptionSnapshot } from "../shared/cloud-models.js";
+import { exportDiagnostics, getCloudChatFunding, getCloudSubscription, getCloudWallet, getProjectLocation, listPluginThemes, notifyAgentModelsChanged, setCloudChatFunding, setProjectLocation } from "./api.js";
+import { hasActiveCloudSubscription, type CloudChatFunding, type CloudSubscriptionSnapshot, type CloudWalletSnapshot } from "../shared/cloud-models.js";
 import { readGeneralPreferences, setGeneralPreference, type GeneralPreferences } from "./general-preferences.js";
-import { Badge, Button, Disclosure, Progress, SegmentedControl, Select, Spinner, Switch, Tooltip } from "./ui/index.js";
+import { Badge, Button, Disclosure, Progress, SegmentedControl, Select, Spinner, Switch, Tabs, Tooltip } from "./ui/index.js";
 import { SettingsGroup, SettingsNote, SettingsRow } from "./settings-parts.js";
 import { FileHistoryAutoClear } from "./project-file-history.js";
 import { ExternalLinkFallback, useExternalLink } from "./external-link.js";
@@ -40,6 +40,7 @@ import { readUsageDataEnabled, setUsageDataEnabled } from "./analytics.js";
 const BILLING_DASHBOARD_URL = "https://account.ohmygame.ai/billing";
 const SUBSCRIPTION_PLANS_URL = "https://account.ohmygame.ai/plans";
 const billingDate = new Intl.DateTimeFormat(language, { dateStyle: "medium", timeStyle: "short" });
+const walletMoney = new Intl.NumberFormat(language, { style: "currency", currency: "USD" });
 const billingPercent = new Intl.NumberFormat(language, { style: "percent", maximumFractionDigits: 1 });
 const LANGUAGE_OPTIONS: readonly { value: LanguagePreference; label: string }[] = [
   { value: "system", label: t("settings.appearance.system") },
@@ -488,7 +489,92 @@ function BillingSettings() {
     </SettingsGroup>;
   }
   const userId = auth.state.user.id;
-  return <BillingSubscription key={userId} userId={userId} link={link} />;
+  return <CloudBilling key={userId} userId={userId} link={link} />;
+}
+
+function CloudBilling({ userId, link }: { userId: string; link: ReturnType<typeof useExternalLink> }) {
+  const [funding, setFunding] = useState<CloudChatFunding>();
+  const [tab, setTab] = useState<CloudChatFunding>("subscription");
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (saving) return;
+    let active = true;
+    const stopFollowing = followProviderSettings(async () => {
+      try {
+        const value = await getCloudChatFunding(userId);
+        if (active) setFunding(value ?? undefined);
+      } catch {
+        if (active) setFunding(undefined);
+      }
+    });
+    return () => { active = false; stopFollowing(); };
+  }, [userId, saving]);
+
+  const tabs = [
+    { value: "subscription" as const, label: t("settings.billing.subscriptionTab") },
+    { value: "wallet" as const, label: t("settings.billing.walletTab") },
+  ];
+  async function chooseFunding(next: CloudChatFunding) {
+    if (next === funding || saving) return;
+    setSaving(true);
+    setFailed(false);
+    try {
+      await setCloudChatFunding(userId, next);
+      setFunding(next);
+      setTab(next);
+    } catch {
+      setFailed(true);
+    } finally {
+      setSaving(false);
+    }
+  }
+  return <>
+    <SettingsGroup>
+      <SettingsRow title={t("settings.billing.funding")} description={t("settings.billing.fundingHint")}>
+        {funding ? <SegmentedControl<CloudChatFunding> size="sm" label={t("settings.billing.funding")} value={funding}
+          options={tabs.map((option) => ({ ...option, disabled: saving }))} onChange={(next) => void chooseFunding(next)} />
+          : <span>{t("settings.billing.unavailable")}</span>}
+      </SettingsRow>
+      {failed ? <SettingsNote tone="danger">{t("settings.billing.fundingFailed")}</SettingsNote> : null}
+    </SettingsGroup>
+    <Tabs<CloudChatFunding> label={t("settings.billing.usageTabs")} value={tab} tabs={tabs} onChange={setTab} />
+    <div role="tabpanel" aria-label={t(tab === "wallet" ? "settings.billing.walletTab" : "settings.billing.subscriptionTab")}>
+      {tab === "wallet" ? <BillingWallet userId={userId} link={link} /> : <BillingSubscription userId={userId} link={link} />}
+    </div>
+  </>;
+}
+
+function BillingWallet({ userId, link }: { userId: string; link: ReturnType<typeof useExternalLink> }) {
+  const [wallet, setWallet] = useState<CloudWalletSnapshot | null>();
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let active = true;
+    const stopFollowing = followProviderSettings(async () => {
+      try {
+        const value = await getCloudWallet(userId);
+        if (!active) return;
+        setWallet(value);
+        setFailed(value === null);
+      } catch {
+        if (active) setFailed(true);
+      }
+    });
+    return () => { active = false; stopFollowing(); };
+  }, [userId]);
+  const balance = wallet ? walletMoney.format(wallet.balance) : t(failed ? "settings.billing.unavailable" : "common.loading");
+  return <SettingsGroup label={t("settings.billing.walletTab")}>
+    <SettingsRow title={t("settings.billing.walletBalance")}><strong aria-live="polite">{balance}</strong></SettingsRow>
+    {wallet ? <SettingsRow title={t("settings.billing.walletSpend", { days: wallet.rangeDays })}>
+      <strong>{walletMoney.format(wallet.spend)}</strong>
+    </SettingsRow> : null}
+    {failed && wallet ? <SettingsNote tone="danger">{t("settings.billing.refreshFailed")}</SettingsNote> : null}
+    <SettingsRow className="settings-billing-dashboard" title={t("settings.billing.walletManage")}>
+      <Button size="sm" icon={<ExternalLink size="sm" />} onClick={() => void link.open(BILLING_DASHBOARD_URL)}>{t("settings.billing.open")}</Button>
+    </SettingsRow>
+    <ExternalLinkFallback url={link.failedUrl} />
+  </SettingsGroup>;
 }
 
 function BillingSubscription({ userId, link }: { userId: string; link: ReturnType<typeof useExternalLink> }) {

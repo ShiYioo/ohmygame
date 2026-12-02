@@ -3,9 +3,12 @@ import path from "node:path";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { CloudSubscriptionSnapshot } from "../src/shared/cloud-models.js";
+import type { CloudChatFunding, CloudSubscriptionSnapshot, CloudWalletSnapshot } from "../src/shared/cloud-models.js";
 import { localDate, type UsageStats } from "../src/shared/usage-stats.js";
 
+const getCloudChatFunding = vi.fn<() => Promise<CloudChatFunding | null>>();
+const getCloudWallet = vi.fn<() => Promise<CloudWalletSnapshot | null>>();
+const setCloudChatFunding = vi.fn<(id: string, funding: CloudChatFunding) => Promise<void>>();
 const getCloudSubscription = vi.fn<() => Promise<CloudSubscriptionSnapshot | null>>();
 const getUsageStats = vi.fn<() => Promise<UsageStats>>();
 let authState: unknown = { status: "signed-out" };
@@ -14,7 +17,10 @@ vi.doMock(path.resolve("src/renderer/auth.tsx"), () => ({
 }));
 vi.doMock(path.resolve("src/renderer/api.ts"), async (importOriginal) => ({
   ...(await importOriginal<object>()),
+  getCloudChatFunding,
   getCloudSubscription,
+  getCloudWallet,
+  setCloudChatFunding,
   getUsageStats,
 }));
 const { SettingsPage } = await import("../src/renderer/settings-page.js");
@@ -25,6 +31,7 @@ let root: ReturnType<typeof createRoot>;
 beforeEach(() => {
   vi.clearAllMocks();
   authState = { status: "signed-out" };
+  getCloudChatFunding.mockResolvedValue("subscription");
   localStorage.clear();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   container = document.createElement("div");
@@ -263,4 +270,30 @@ it("explains a paid subscription that is still activating and does not show usag
   expect(container.textContent).toContain("Payment received");
   expect(container.textContent).not.toContain("5-hour window");
   expect(container.textContent).toContain("Open billing dashboard");
+});
+
+
+it("lets the wallet tab show spending independently of the selected funding source", async () => {
+  authState = { status: "signed-in", user: { id: "user-1" } };
+  getCloudSubscription.mockResolvedValue({
+    account_status: "unavailable", currency: "USD", current: null,
+    window_subscription: { active: false, billing_mode: "subscription", models: [] },
+  });
+  getCloudWallet.mockResolvedValue({ balance: 12.5, spend: 3, currency: "USD", rangeDays: 30 });
+  setCloudChatFunding.mockImplementation(async (_id, funding) => {
+    getCloudChatFunding.mockResolvedValue(funding);
+  });
+  await renderSettings("billing");
+
+  const walletTab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => tab.textContent === "Wallet")!;
+  await act(async () => walletTab.click());
+  expect(container.textContent).toContain("$12.50");
+  expect(container.textContent).toContain("Wallet spend in the last 30 days");
+  expect(container.textContent).toContain("$3.00");
+  expect(setCloudChatFunding).not.toHaveBeenCalled();
+
+  const walletFunding = [...container.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((choice) => choice.textContent === "Wallet")!;
+  await act(async () => walletFunding.click());
+  expect(setCloudChatFunding).toHaveBeenCalledWith("user-1", "wallet");
+  expect(walletFunding.getAttribute("aria-checked")).toBe("true");
 });

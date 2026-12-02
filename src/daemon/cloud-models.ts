@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { BUILTIN_CLOUD_CATALOG, hasActiveCloudSubscription, type Cloud3DRequest, type CloudCatalog, type CloudConnectionState, type CloudGenerationJob, type CloudQuotaSnapshot, type CloudSubscriptionSnapshot } from "../shared/cloud-models.js";
+import { BUILTIN_CLOUD_CATALOG, hasActiveCloudSubscription, type Cloud3DRequest, type CloudCatalog, type CloudChatFunding, type CloudChatModel, type CloudConnectionState, type CloudGenerationJob, type CloudQuotaSnapshot, type CloudSubscriptionSnapshot, type CloudWalletSnapshot } from "../shared/cloud-models.js";
+import type { CloudFundingSettings } from "./cloud-funding-settings.js";
 import type { MediaModelCatalog, Model3DModel, ProviderSummary } from "../shared/contracts.js";
 import { Model3DGenerationError, readModel3DResult, type Model3DGenerationInput, type Model3DGenerator } from "./model3d.js";
+
+type ChatCredential = { baseUrl: string; subscriptionKey?: string; walletKey?: string };
 
 /** Product access tokens stay in daemon memory and only go to the configured cloud API. */
 export class CloudModelsClient implements Model3DGenerator {
@@ -12,10 +15,16 @@ export class CloudModelsClient implements Model3DGenerator {
   private subscriptionSnapshot?: { token: string; value: CloudSubscriptionSnapshot; until: number };
   private subscriptionPending?: { token: string; request: Promise<CloudSubscriptionSnapshot | null> };
   private subscriptionCatalogRetryAt = 0;
+  private walletCatalogCache?: {
+    token: string;
+    until: number;
+    models?: CloudChatModel[];
+    request: Promise<CloudChatModel[]>;
+  };
   private chatCredential?: {
     token: string;
     until: number;
-    request: Promise<{ baseUrl: string; apiKey: string }>;
+    request: Promise<ChatCredential>;
   };
   private error?: string;
   private fetchedAt = 0;
@@ -23,7 +32,8 @@ export class CloudModelsClient implements Model3DGenerator {
   private refreshPending?: Promise<void>;
   private readonly apiUrl: string;
   constructor(apiUrl: string, private readonly request: typeof fetch = fetch,
-    private readonly wait: (milliseconds: number, signal: AbortSignal) => Promise<unknown> = (milliseconds, signal) => delay(milliseconds, undefined, { signal })) {
+    private readonly wait: (milliseconds: number, signal: AbortSignal) => Promise<unknown> = (milliseconds, signal) => delay(milliseconds, undefined, { signal }),
+    private readonly fundingSettings?: CloudFundingSettings) {
     const url = new URL(apiUrl);
     if ((url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) || url.username || url.password) throw new Error("Cloud API must use HTTPS (or local development HTTP)");
     this.apiUrl = url.href.replace(/\/$/, "");
@@ -44,6 +54,7 @@ export class CloudModelsClient implements Model3DGenerator {
     this.subscriptionPending = undefined;
     this.subscriptionCatalogRetryAt = 0;
     this.chatCredential = undefined;
+    this.walletCatalogCache = undefined;
     this.error = undefined;
     if (input) await this.refresh(true);
   }
@@ -122,50 +133,156 @@ export class CloudModelsClient implements Model3DGenerator {
       if (this.subscriptionPending?.request === request) this.subscriptionPending = undefined;
     }
   }
-  async subscriptionRelay(model: string, signal?: AbortSignal) {
+  async chatCatalog() {
+    const funding = await this.chatFunding().catch(() => null);
+    if (!funding) return { models: [], loading: false };
+    if (funding === "wallet") return this.walletCatalog();
+    const { snapshot, loading } = this.subscriptionCatalog();
+    const plan = snapshot?.window_subscription;
+    return { models: plan && hasActiveCloudSubscription(plan) ? plan.models : [], loading };
+  }
+
+  async chatFunding(userId?: string): Promise<CloudChatFunding | null> {
+    const session = this.session;
+    if (!session || (userId !== undefined && session.userId !== userId)) return null;
+    const funding = await this.fundingSettings?.get(session.userId) ?? "subscription";
+    return this.session === session ? funding : null;
+  }
+
+  async setChatFunding(userId: string, funding: CloudChatFunding): Promise<boolean> {
+    const session = this.session;
+    if (session?.userId !== userId || !this.fundingSettings) return false;
+    await this.fundingSettings.set(userId, funding);
+    return this.session === session;
+  }
+
+  async wallet(userId: string): Promise<CloudWalletSnapshot | null> {
+    const session = this.session;
+    if (session?.userId !== userId) return null;
+    const token = session.token;
+    // Cloud calculates these amounts from wallet-funded usage only.
+    const { data } = await this.json<{ data: { summary: { available_balance: number; total_spend: number; currency: "USD"; range_days: number } } }>(
+      "/api/usage?page=1", session, { signal: AbortSignal.timeout(15_000) });
+    if (this.session !== session || session.token !== token) return null;
+    const summary = data?.summary;
+    if (!summary || summary.currency !== "USD" ||
+      !Number.isFinite(summary.available_balance) || !Number.isFinite(summary.total_spend) || !Number.isFinite(summary.range_days)) {
+      throw new Model3DGenerationError("Invalid Cloud wallet response", 502);
+    }
+    return { balance: summary.available_balance, spend: summary.total_spend, currency: summary.currency, rangeDays: summary.range_days };
+  }
+
+  walletCatalog() {
+    if (!this.session) return { models: [], loading: false };
+    const cache = this.walletCatalogCache;
+    if (cache?.token === this.session.token && cache.until > Date.now()) {
+      return { models: cache.models ?? [], loading: cache.models === undefined };
+    }
+    void this.walletModels().catch(() => {});
+    return { models: cache?.token === this.session.token ? cache.models ?? [] : [], loading: true };
+  }
+
+  async walletModels(): Promise<CloudChatModel[]> {
+    const session = this.session;
+    if (!session) return [];
+    const token = session.token;
+    const cached = this.walletCatalogCache;
+    if (cached?.token === token && cached.until > Date.now()) return cached.request;
+    const cache: NonNullable<CloudModelsClient["walletCatalogCache"]> = {
+      token, until: Infinity, request: (async () => {
+        const credential = this.managedChatCredential(session);
+        const { baseUrl, walletKey } = await credential.request;
+        if (this.session !== session || session.token !== token) return [];
+        if (!walletKey) throw new Error("Cloud did not return a wallet key.");
+        const response = await this.request(`${baseUrl}/models`, {
+          headers: { authorization: `Bearer ${walletKey}` },
+          redirect: "error",
+          signal: AbortSignal.any([session.controller.signal, AbortSignal.timeout(15_000)]),
+        });
+        if (response.status === 401 && this.chatCredential === credential) this.chatCredential = undefined;
+        if (!response.ok) throw new Error("Cloud wallet models are unavailable.");
+        const { data } = await response.json() as { data?: Array<{ id: unknown; supported_endpoint_types?: string[] }> };
+        if (this.session !== session || session.token !== token) return [];
+        if (!Array.isArray(data)) throw new Error("Invalid Cloud wallet model list.");
+        const ids = new Set<string>();
+        for (const model of data) {
+          if (typeof model?.id === "string" && model.id.trim() && (!model.supported_endpoint_types || (Array.isArray(model.supported_endpoint_types) && model.supported_endpoint_types.includes("openai")))) {
+            ids.add(model.id);
+          }
+        }
+        return [...ids].map((id) => ({ id }));
+      })(),
+    };
+    cache.request = cache.request.then((models) => {
+      cache.models = models;
+      cache.until = Date.now() + 30_000;
+      return models;
+    }, (cause) => {
+      cache.models = [];
+      cache.until = Date.now() + 10_000;
+      throw cause;
+    });
+    this.walletCatalogCache = cache;
+    return cache.request;
+  }
+
+  async chatRelay(model: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
     const session = this.session;
-    if (!session) throw new Error("Sign in to use subscription models.");
-    const subscription = (await this.subscription(false, session.userId))?.window_subscription;
-    if (this.session !== session || !subscription || !hasActiveCloudSubscription(subscription) || !subscription.models.some(({ id }) => id === model)) {
-      throw new Error("This model is not available with the current subscription.");
+    if (!session) throw new Error("Sign in to use Cloud models.");
+    const funding = await this.chatFunding();
+    if (!funding || this.session !== session) throw new Error("Cloud account changed.");
+    const subscription = funding === "subscription" ? (await this.subscription(false, session.userId))?.window_subscription : undefined;
+    const models = funding === "wallet" ? await this.walletModels() :
+      subscription && hasActiveCloudSubscription(subscription) ? subscription.models : [];
+    if (this.session !== session || !models.some(({ id }) => id === model)) {
+      throw new Error("This model is not available with the selected Cloud funding source.");
     }
-    const token = session.token;
-    let credential = this.chatCredential;
-    if (credential?.token !== token || credential.until <= Date.now()) {
-      const request = this.json<{ data: { base_url: string; subscription_key?: string; wallet_key?: string; api_key?: string } }>("/api/credential", session, {
-        method: "POST",
-        signal: AbortSignal.timeout(15_000),
-      }).then(({ data }) => {
-        // Older Cloud deployments supplied api_key as the subscription key.
-        const apiKey = data.subscription_key ?? data.api_key;
-        const url = new URL(data.base_url);
-        const local = ["localhost", "127.0.0.1", "[::1]"];
-        const localRelay = url.protocol === "http:" && local.includes(url.hostname) && local.includes(new URL(this.apiUrl).hostname);
-        if ((!localRelay && url.protocol !== "https:") || url.username || url.password || url.search || url.hash || !apiKey?.trim() || apiKey === data.wallet_key) {
-          throw new Error("Cloud returned an invalid model relay credential.");
-        }
-        return { baseUrl: url.href.replace(/\/$/, ""), apiKey };
-      }).catch((cause) => {
-        if (this.chatCredential?.request === request) this.chatCredential = undefined;
-        throw cause;
-      });
-      credential = { token, request, until: Date.now() + 60_000 };
-      this.chatCredential = credential;
-    }
-    const result = await credential.request;
+    const credential = this.managedChatCredential(session);
+    const { baseUrl, subscriptionKey, walletKey } = await credential.request;
     const combined = signal ? AbortSignal.any([signal, session.controller.signal]) : session.controller.signal;
+    if (await this.chatFunding() !== funding) throw new Error("Cloud funding changed. Try again.");
     combined.throwIfAborted();
+    const apiKey = funding === "wallet" ? walletKey : subscriptionKey;
+    if (!apiKey) throw new Error("Cloud did not return the selected billing key.");
     return {
-      ...result,
+      baseUrl, apiKey, funding,
       signal: combined,
       invalidateCredential: () => {
-        if (this.chatCredential === credential) this.chatCredential = undefined;
+        if (this.chatCredential === credential) {
+          this.chatCredential = undefined;
+          this.walletCatalogCache = undefined;
+        }
       },
       finished: () => {
-        if (this.session === session) this.subscriptionSnapshot = undefined;
+        if (funding === "subscription" && this.session === session) this.subscriptionSnapshot = undefined;
       },
     };
+  }
+
+  private managedChatCredential(session: NonNullable<CloudModelsClient["session"]>) {
+    const cached = this.chatCredential;
+    if (cached?.token === session.token && cached.until > Date.now()) return cached;
+    const request = this.json<{ data: { base_url: string; subscription_key?: string; wallet_key?: string; api_key?: string } }>("/api/credential", session, {
+      method: "POST",
+      signal: AbortSignal.timeout(15_000),
+    }).then(({ data }): ChatCredential => {
+      // Older Cloud deployments supplied api_key as the subscription key.
+      const subscriptionKey = (data.subscription_key ?? data.api_key)?.trim();
+      const walletKey = data.wallet_key?.trim();
+      const url = new URL(data.base_url);
+      const local = ["localhost", "127.0.0.1", "[::1]"];
+      const localRelay = url.protocol === "http:" && local.includes(url.hostname) && local.includes(new URL(this.apiUrl).hostname);
+      if ((!localRelay && url.protocol !== "https:") || url.username || url.password || url.search || url.hash ||
+        (subscriptionKey && subscriptionKey === walletKey)) {
+        throw new Error("Cloud returned an invalid model relay credential.");
+      }
+      return { baseUrl: url.href.replace(/\/$/, ""), subscriptionKey, walletKey };
+    }).catch((cause) => {
+      if (this.chatCredential?.request === request) this.chatCredential = undefined;
+      throw cause;
+    });
+    return this.chatCredential = { token: session.token, request, until: Date.now() + 60_000 };
   }
   hasProvider(providerId: string): boolean { return this.metadata.providers.some((provider) => provider.id === providerId); }
   /**

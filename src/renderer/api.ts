@@ -481,6 +481,21 @@ export async function getCloudSubscription(userId: string, refresh = false): Pro
   return request(`/cloud/subscription?${query}`);
 }
 
+export async function getCloudChatFunding(userId: string): Promise<import("../shared/cloud-models.js").CloudChatFunding | null> {
+  const result = await request<{ funding: import("../shared/cloud-models.js").CloudChatFunding | null }>(
+    `/cloud/chat-funding?${new URLSearchParams({ userId })}`);
+  return result.funding;
+}
+
+export async function setCloudChatFunding(userId: string, funding: import("../shared/cloud-models.js").CloudChatFunding): Promise<void> {
+  await request("/cloud/chat-funding", { method: "PUT", body: JSON.stringify({ userId, funding }) });
+  notifyAgentModelsChanged();
+}
+
+export function getCloudWallet(userId: string): Promise<import("../shared/cloud-models.js").CloudWalletSnapshot | null> {
+  return request(`/cloud/wallet?${new URLSearchParams({ userId })}`);
+}
+
 export async function listProviders(): Promise<ProviderSummary[]> {
   return request(`/settings/providers?locale=${encodeURIComponent(language)}`);
 }

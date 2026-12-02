@@ -8,8 +8,9 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/daemon/app.js";
 import { CloudModelsClient } from "../src/daemon/cloud-models.js";
-import { SUBSCRIPTION_PROVIDER, syncSubscriptionProvider } from "../src/daemon/subscription-chat.js";
-import { BUILTIN_CLOUD_CATALOG, HYPER3D_CONNECTION_ID, HYPER3D_DEFAULT_TIER, type CloudQuotaSnapshot } from "../src/shared/cloud-models.js";
+import { syncCloudChatProvider } from "../src/daemon/cloud-chat.js";
+import { CloudFundingSettings } from "../src/daemon/cloud-funding-settings.js";
+import { BUILTIN_CLOUD_CATALOG, CLOUD_CHAT_PROVIDER, HYPER3D_CONNECTION_ID, HYPER3D_DEFAULT_TIER, type CloudQuotaSnapshot } from "../src/shared/cloud-models.js";
 import { accountCloudState, canAffordCloudModel, cloudQuotaSummary, quotaResetTime, CloudQuotaDetails, CloudQuotaStatus } from "../src/renderer/cloud-quota.js";
 import { ToolRunner } from "../src/daemon/tools.js";
 import { ProjectManager } from "../src/daemon/projects.js";
@@ -56,7 +57,7 @@ async function fixture(cloudFetch = remote()) {
   const request = (url: string, method: "GET" | "PUT" | "PATCH" = "GET", body?: unknown) => app.inject({ method, url,
     headers: { authorization: "Bearer daemon-token", ...(body !== undefined ? { "content-type": "application/json" } : {}) },
     ...(body !== undefined ? { payload: JSON.stringify(body) } : {}) });
-  return { app, directory, cloudFetch, request };
+  return { app, directory, cloudFetch, request, runtime };
 }
 describe("desktop free cloud connection", () => {
   it("keeps account and API-key models together, and gates both with a persistent Hyper3D switch", async () => {
@@ -239,12 +240,12 @@ describe("desktop free cloud connection", () => {
       String(url).endsWith("/api/billing/subscription") ? pending : base(url, init)));
     await request("/cloud/session", "PUT", { accessToken: "account-token-1", userId: "user-1" });
     const catalog = await request("/models?runtimes=1");
-    expect(catalog.json().loadingProviders).toContain(SUBSCRIPTION_PROVIDER);
+    expect(catalog.json().loadingProviders).toContain(CLOUD_CHAT_PROVIDER);
     finish(Response.json({ data: { window_subscription: { active: true, models: [{ id: "chat-model", multiplier: "2" }] } } }));
     await vi.waitFor(async () => {
       const ready = await request("/models?runtimes=1");
-      expect(ready.json().models).toContainEqual(expect.objectContaining({ provider: SUBSCRIPTION_PROVIDER, id: "chat-model" }));
-      expect(ready.json().textDefaultModel?.provider).not.toBe(SUBSCRIPTION_PROVIDER);
+      expect(ready.json().models).toContainEqual(expect.objectContaining({ provider: CLOUD_CHAT_PROVIDER, id: "chat-model" }));
+      expect(ready.json().textDefaultModel?.provider).not.toBe(CLOUD_CHAT_PROVIDER);
     });
   });
   it("uses managed chat credentials only for subscribed models and cancels them on logout", async () => {
@@ -263,18 +264,18 @@ describe("desktop free cloud connection", () => {
     });
     const client = new CloudModelsClient("https://cloud.example", request);
     await client.setSession({ accessToken: "account-token-1", userId: "user-1" });
-    await expect(client.subscriptionRelay("other-model")).rejects.toThrow("not available");
+    await expect(client.chatRelay("other-model")).rejects.toThrow("not available");
     expect(request.mock.calls.filter(([url]) => String(url).endsWith("/api/credential"))).toHaveLength(0);
-    const [relay, sameAccount] = await Promise.all([client.subscriptionRelay("chat-model"), client.subscriptionRelay("chat-model")]);
+    const [relay, sameAccount] = await Promise.all([client.chatRelay("chat-model"), client.chatRelay("chat-model")]);
     expect(relay).toMatchObject({ baseUrl: "https://relay.example/v1", apiKey: "managed-relay-credential" });
     expect(sameAccount.apiKey).toBe(relay.apiKey);
     expect(request.mock.calls.filter(([url]) => String(url).endsWith("/api/credential"))).toHaveLength(1);
     expiresAt = 1;
     await client.subscription(true);
-    await expect(client.subscriptionRelay("chat-model")).rejects.toThrow("not available");
+    await expect(client.chatRelay("chat-model")).rejects.toThrow("not available");
     await client.setSession(null);
     expect(relay.signal.aborted).toBe(true);
-    await expect(client.subscriptionRelay("chat-model")).rejects.toThrow("Sign in");
+    await expect(client.chatRelay("chat-model")).rejects.toThrow("Sign in");
   });
   it("dispatches with the subscription key, refreshes a revoked key and reports exhausted quota", async () => {
     const base = remote();
@@ -294,8 +295,8 @@ describe("desktop free cloud connection", () => {
     directories.push(directory);
     const runtime = await ModelRuntime.create({ authPath: path.join(directory, "auth.json"), modelsPath: null, refreshOnCreate: false });
     await cloud.setSession({ accessToken: "account-token-1", userId: "user-1" });
-    await syncSubscriptionProvider(runtime, cloud);
-    const model = runtime.getModel(SUBSCRIPTION_PROVIDER, "chat-model")!;
+    await syncCloudChatProvider(runtime, cloud);
+    const model = runtime.getModel(CLOUD_CHAT_PROVIDER, "chat-model")!;
     expect(model).toMatchObject({ name: "chat-model · ×2", contextWindow: 32_768, maxTokens: 4_096 });
     const context = { messages: [{ role: "user" as const, content: "Hello", timestamp: 1 }] };
     const fetchRelay = vi.fn<typeof fetch>(async (url, init) => {
@@ -320,9 +321,70 @@ describe("desktop free cloud connection", () => {
     expect(fetchRelay).toHaveBeenCalledTimes(2);
     expect(credentialReads).toBe(2);
     await cloud.setSession(null);
-    await syncSubscriptionProvider(runtime, cloud);
-    expect(runtime.getModel(SUBSCRIPTION_PROVIDER, "chat-model")).toBeUndefined();
+    await syncCloudChatProvider(runtime, cloud);
+    expect(runtime.getModel(CLOUD_CHAT_PROVIDER, "chat-model")).toBeUndefined();
   });
+  it("switches existing Cloud conversations to the wallet key and scopes the choice to the signed-in account", async () => {
+    const base = remote();
+    const cloudFetch = vi.fn<typeof fetch>(async (url, init) => {
+      const request = new Request(url, init);
+      const route = new URL(request.url).pathname;
+      if (route === "/api/billing/subscription") {
+        return Response.json({ data: { window_subscription: { active: true, models: [{ id: "chat-model", multiplier: "2" }] } } });
+      }
+      if (route === "/api/credential") {
+        return Response.json({ data: { base_url: "https://relay.example/v1", subscription_key: "subscription-key", wallet_key: "wallet-key" } });
+      }
+      if (request.url === "https://relay.example/v1/models") {
+        expect(request.headers.get("authorization")).toBe("Bearer wallet-key");
+        expect(request.redirect).toBe("error");
+        return Response.json({ data: [
+          { id: "chat-model", supported_endpoint_types: ["openai"] },
+          { id: "video-model", supported_endpoint_types: ["openai-video"] },
+        ] });
+      }
+      if (request.url === "https://cloud.example/api/usage?page=1") {
+        expect(request.headers.get("authorization")).toBe("Bearer account-token-1");
+        return Response.json({ data: { summary: { available_balance: 12.5, total_spend: 3, currency: "USD", range_days: 30 } } });
+      }
+      return base(url, init);
+    });
+    const { request, directory, runtime } = await fixture(cloudFetch);
+    await request("/cloud/session", "PUT", { accessToken: "account-token-1", userId: "user-1" });
+    expect((await request("/cloud/chat-funding?userId=user-1")).json()).toEqual({ funding: "subscription" });
+    await vi.waitFor(async () => {
+      expect((await request("/models?runtimes=1")).json().models).toContainEqual(expect.objectContaining({ provider: CLOUD_CHAT_PROVIDER, id: "chat-model" }));
+    });
+    const savedModel = runtime.getModel(CLOUD_CHAT_PROVIDER, "chat-model")!;
+    const receivedKeys: Array<string | null> = [];
+    const chat = () => runtime.streamSimple(savedModel, { messages: [{ role: "user", content: "Hello", timestamp: 1 }] }, {
+      fetch: async (url, init) => {
+        const outgoing = new Request(url, init);
+        expect(outgoing.url).toBe("https://relay.example/v1/chat/completions");
+        receivedKeys.push(outgoing.headers.get("authorization"));
+        return Response.json({ error: { message: "Test response" } }, { status: 400 });
+      },
+    }).result();
+    await chat();
+
+    const mismatch = await request("/cloud/chat-funding", "PUT", { userId: "user-2", funding: "wallet" });
+    expect(mismatch.statusCode).toBe(409);
+    expect((await request("/cloud/chat-funding", "PUT", { userId: "user-1", funding: "wallet" })).statusCode).toBe(204);
+    await chat();
+    expect(receivedKeys).toEqual(["Bearer subscription-key", "Bearer wallet-key"]);
+    const walletModels = (await request("/models?runtimes=1")).json().models;
+    expect(walletModels.filter((model: { provider: string }) => model.provider === CLOUD_CHAT_PROVIDER)).toEqual([
+      expect.objectContaining({ id: "chat-model", name: "chat-model" }),
+    ]);
+    expect((await request("/cloud/wallet?userId=user-1")).json()).toEqual({ balance: 12.5, spend: 3, currency: "USD", rangeDays: 30 });
+    expect((await request("/cloud/wallet?userId=user-2")).json()).toBeNull();
+
+    const settings = new CloudFundingSettings(directory);
+    expect(await settings.get("user-1")).toBe("wallet");
+    expect(await settings.get("user-2")).toBe("subscription");
+    expect(await readFile(path.join(directory, "cloud-funding.json"), "utf8")).not.toContain("wallet-key");
+  });
+
   it("uses only the account token and retries a lost create response with the same idempotency key", async () => {
     let first = true;
     const base = remote();

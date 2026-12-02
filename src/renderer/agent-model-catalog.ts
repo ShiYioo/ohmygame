@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { isAgentRuntimeId, type AccountProfileIds } from "../shared/agent-runtimes.js";
-import { SUBSCRIPTION_PROVIDER } from "../shared/cloud-models.js";
+import { CLOUD_CHAT_PROVIDER } from "../shared/cloud-models.js";
 import type { AgentModelCatalog, AgentModelRef } from "../shared/contracts.js";
 import { listModels, waitForRuntime } from "./api.js";
 import { subscribeAgentModelsChanged } from "./model-settings-events.js";
@@ -139,7 +139,7 @@ export function useAgentModels(options: { agentRuntimes?: boolean; accountProfil
 export function useTextModels(): AgentModelCatalogState {
   const catalog = useAgentModels({ agentRuntimes: true });
   return useMemo(() => {
-    const models = catalog.models.filter((model) => model.provider !== SUBSCRIPTION_PROVIDER &&
+    const models = catalog.models.filter((model) => model.provider !== CLOUD_CHAT_PROVIDER &&
       (!isAgentRuntimeId(model.provider) || model.standalone));
     const find = (ref: AgentModelRef | undefined) => ref && models.find((model) => model.provider === ref.provider && model.id === ref.id);
     const chosen = find(catalog.textDefaultModel) ?? find(catalog.defaultModel) ?? models[0];

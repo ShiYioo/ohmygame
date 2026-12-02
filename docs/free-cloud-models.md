@@ -52,19 +52,24 @@ Hyper3D's `check_balance` reports upstream credits and does not document remaini
 daily free model requests. The desktop displays only the account's daily allocation;
 there is no platform daily quota. Unknown personal allowances are displayed as unavailable.
 
-## Subscription models
+## Cloud chat billing
 
-After signing in, open **Settings → Billing** to see the active plan, the
-5-hour and weekly usage windows, and the model multipliers. The billing
-dashboard handles payments and plan changes. Paid plans awaiting activation,
-plans with payment issues, and administrator grants have their own status.
+After signing in, open **Settings → Billing**. The **Subscription** tab shows
+the active plan, 5-hour and weekly usage windows, and model multipliers. The
+**Wallet** tab shows remaining credit and recent wallet spend. Payments and
+plan changes go through the Cloud billing dashboard.
 
-Models included in an active plan appear under **OhMyGame Cloud** in the
-conversation model picker. The daemon obtains the managed subscription key
-from Cloud when a model is used. The wallet key is separate, and subscription
-requests do not spend the wallet balance. If a key is revoked, the next
-attempt after the relay rejects it obtains a fresh key. Signing out discards
-the credentials and cancels in-flight subscription requests.
+Choose **Subscription** or **Wallet** under **Cloud chat funding**. This
+desktop remembers the choice for each Cloud account. Switching usage tabs
+only changes which balances are shown. Subscription funding is the default.
+
+The conversation model picker lists models available to the selected funding
+source under **OhMyGame Cloud**. The next Cloud chat request uses that
+source's managed key. If a saved conversation's model is unavailable with the
+new source, choose an available model. A request never falls back to the
+other source. If a key is revoked, the next attempt after the relay rejects
+it obtains a fresh key. Signing out discards the credentials and cancels
+in-flight Cloud chat requests.
 
 ## Cloud configuration
 
