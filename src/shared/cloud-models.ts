@@ -43,12 +43,21 @@ export interface CloudQuota {
   personal: QuotaBalance;
 }
 export interface CloudQuotaSnapshot { userId: string; quotas: CloudQuota[]; fetchedAt: string }
+export const SUBSCRIPTION_PROVIDER = "ohmygame-subscription";
+
 export interface CloudSubscriptionSnapshot {
-  wallet_credits: number;
-  used_wallet_credits: number;
   account_status: "active" | "unavailable";
   currency: string;
-  current: { plan_key: string; plan_name: string; status: string; renews_at?: string; cancel_at_period_end: boolean } | null;
+  current: {
+    plan_key: string;
+    plan_name: string;
+    status: string;
+    renews_at?: string;
+    cancel_at_period_end: boolean;
+    managed_by?: "stripe" | "admin";
+  } | null;
+  activation?: { plan_key: string; plan_name: string; since?: string } | null;
+  payment_issue?: { status: "past_due" | "unpaid" | "incomplete"; plan_key: string; plan_name: string } | null;
   window_subscription: {
     active: boolean;
     billing_mode: "subscription";
@@ -59,6 +68,11 @@ export interface CloudSubscriptionSnapshot {
     models: Array<{ id: string; multiplier: string; context_window?: number; max_output_tokens?: number }>;
   };
 }
+/** Active access can expire while the desktop still has a snapshot. */
+export function hasActiveCloudSubscription(plan: CloudSubscriptionSnapshot["window_subscription"] | undefined): boolean {
+  return plan?.active === true && (plan.expires_at === undefined || plan.expires_at * 1_000 > Date.now());
+}
+
 export interface CloudConnectionState { availability: CloudAvailability; userId?: string; quota?: CloudQuota; message?: string }
 export type CloudJobStatus = "queued" | "running" | "succeeded" | "failed" | "submission_unknown";
 export interface CloudGenerationJob {

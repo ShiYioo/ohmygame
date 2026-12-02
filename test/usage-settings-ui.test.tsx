@@ -3,8 +3,10 @@ import path from "node:path";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { CloudSubscriptionSnapshot } from "../src/shared/cloud-models.js";
 import { localDate, type UsageStats } from "../src/shared/usage-stats.js";
 
+const getCloudSubscription = vi.fn<() => Promise<CloudSubscriptionSnapshot | null>>();
 const getUsageStats = vi.fn<() => Promise<UsageStats>>();
 let authState: unknown = { status: "signed-out" };
 vi.doMock(path.resolve("src/renderer/auth.tsx"), () => ({
@@ -12,6 +14,7 @@ vi.doMock(path.resolve("src/renderer/auth.tsx"), () => ({
 }));
 vi.doMock(path.resolve("src/renderer/api.ts"), async (importOriginal) => ({
   ...(await importOriginal<object>()),
+  getCloudSubscription,
   getUsageStats,
 }));
 const { SettingsPage } = await import("../src/renderer/settings-page.js");
@@ -36,11 +39,11 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function renderUsage(): Promise<void> {
+async function renderSettings(section: "usage" | "billing" = "usage"): Promise<void> {
   await act(async () =>
     root.render(
       <SettingsPage
-        section="usage"
+        section={section}
         onLeave={() => {}}
         onSectionChange={() => {}}
       />,
@@ -79,7 +82,7 @@ it("shows token use on its own page even when signed out", async () => {
     ]),
   );
 
-  await renderUsage();
+  await renderSettings();
 
   expect(container.textContent).not.toContain("Not signed in");
   expect(container.textContent).toContain("Token usage");
@@ -99,7 +102,7 @@ it("shows token use on its own page even when signed out", async () => {
 it("says when nothing has been used yet and keeps sharing off", async () => {
   getUsageStats.mockResolvedValue(usage([]));
 
-  await renderUsage();
+  await renderSettings();
 
   expect(container.textContent).toContain("No usage yet");
   const share = [...container.querySelectorAll("button")].find(
@@ -110,7 +113,7 @@ it("says when nothing has been used yet and keeps sharing off", async () => {
 
 it("opens a card to share that leaves project names out", async () => {
   getUsageStats.mockResolvedValue(usage([{ input: 2_000, output: 100 }]));
-  await renderUsage();
+  await renderSettings();
 
   const share = [...container.querySelectorAll("button")].find(
     (button) => button.textContent === "Share",
@@ -148,7 +151,7 @@ async function openShare(): Promise<void> {
 
 it("keeps the colour choice in the share dialog and remembers it for the page", async () => {
   getUsageStats.mockResolvedValue(usage([{ input: 2_000, output: 100 }]));
-  await renderUsage();
+  await renderSettings();
   const page = () => container.querySelector(".usage") as HTMLElement;
   expect(page().style.getPropertyValue("--usage-color")).toBe(
     "var(--color-accent)",
@@ -200,7 +203,7 @@ it("draws the account's avatar on the card, or initials if it can't be read", as
     user: { id: "u1", name: "Ada Lovelace", avatarUrl },
   };
   getUsageStats.mockResolvedValue(usage([{ input: 2_000, output: 100 }]));
-  await renderUsage();
+  await renderSettings();
   await openShare();
   const card = () => document.body.querySelector(".usage-share-preview svg")!;
   const loading = images.find((image) => image.src === avatarUrl)!;
@@ -226,7 +229,7 @@ it("draws the account's avatar on the card, or initials if it can't be read", as
 it("puts the signed-in person's name on the card unless they hide it", async () => {
   authState = { status: "signed-in", user: { id: "u1", name: "Ada Lovelace" } };
   getUsageStats.mockResolvedValue(usage([{ input: 2_000, output: 100 }]));
-  await renderUsage();
+  await renderSettings();
   await openShare();
   const card = () => document.body.querySelector(".usage-share-preview svg")!;
 
@@ -241,4 +244,23 @@ it("puts the signed-in person's name on the card unless they hide it", async () 
 
   expect(card().textContent).not.toContain("Ada Lovelace");
   expect(card().textContent).toContain("OhMyGame");
+});
+
+
+it("explains a paid subscription that is still activating and does not show usage windows", async () => {
+  authState = { status: "signed-in", user: { id: "user-1" } };
+  getCloudSubscription.mockResolvedValue({
+    account_status: "unavailable",
+    currency: "USD",
+    current: null,
+    activation: { plan_key: "plus", plan_name: "Plus" },
+    window_subscription: { active: false, billing_mode: "subscription", models: [] },
+  });
+
+  await renderSettings("billing");
+
+  expect(container.textContent).toContain("Plus");
+  expect(container.textContent).toContain("Payment received");
+  expect(container.textContent).not.toContain("5-hour window");
+  expect(container.textContent).toContain("Open billing dashboard");
 });

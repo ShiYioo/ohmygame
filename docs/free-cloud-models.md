@@ -52,6 +52,20 @@ Hyper3D's `check_balance` reports upstream credits and does not document remaini
 daily free model requests. The desktop displays only the account's daily allocation;
 there is no platform daily quota. Unknown personal allowances are displayed as unavailable.
 
+## Subscription models
+
+After signing in, open **Settings → Billing** to see the active plan, the
+5-hour and weekly usage windows, and the model multipliers. The billing
+dashboard handles payments and plan changes. Paid plans awaiting activation,
+plans with payment issues, and administrator grants have their own status.
+
+Models included in an active plan appear under **OhMyGame Cloud** in the
+conversation model picker. The daemon obtains the managed subscription key
+from Cloud when a model is used. The wallet key is separate, and subscription
+requests do not spend the wallet balance. If a key is revoked, the next
+attempt after the relay rejects it obtains a fresh key. Signing out discards
+the credentials and cancels in-flight subscription requests.
+
 ## Cloud configuration
 
 In `ohmygame-cloud`, apply

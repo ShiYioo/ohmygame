@@ -244,13 +244,15 @@ describe("desktop free cloud connection", () => {
     await vi.waitFor(async () => {
       const ready = await request("/models?runtimes=1");
       expect(ready.json().models).toContainEqual(expect.objectContaining({ provider: SUBSCRIPTION_PROVIDER, id: "chat-model" }));
+      expect(ready.json().textDefaultModel?.provider).not.toBe(SUBSCRIPTION_PROVIDER);
     });
   });
   it("uses managed chat credentials only for subscribed models and cancels them on logout", async () => {
     const base = remote();
+    let expiresAt: number | undefined;
     const request = vi.fn<typeof fetch>(async (url, init) => {
       if (String(url).endsWith("/api/billing/subscription")) {
-        return Response.json({ data: { window_subscription: { active: true, models: [{ id: "chat-model", multiplier: "2" }] } } });
+        return Response.json({ data: { window_subscription: { active: true, expires_at: expiresAt, models: [{ id: "chat-model", multiplier: "2" }] } } });
       }
       if (String(url).endsWith("/api/credential")) {
         expect(init?.method).toBe("POST");
@@ -267,12 +269,16 @@ describe("desktop free cloud connection", () => {
     expect(relay).toMatchObject({ baseUrl: "https://relay.example/v1", apiKey: "managed-relay-credential" });
     expect(sameAccount.apiKey).toBe(relay.apiKey);
     expect(request.mock.calls.filter(([url]) => String(url).endsWith("/api/credential"))).toHaveLength(1);
+    expiresAt = 1;
+    await client.subscription(true);
+    await expect(client.subscriptionRelay("chat-model")).rejects.toThrow("not available");
     await client.setSession(null);
     expect(relay.signal.aborted).toBe(true);
     await expect(client.subscriptionRelay("chat-model")).rejects.toThrow("Sign in");
   });
-  it("dispatches subscription chat through the managed relay and reports the exhausted window", async () => {
+  it("dispatches with the subscription key, refreshes a revoked key and reports exhausted quota", async () => {
     const base = remote();
+    let credentialReads = 0;
     const cloud = new CloudModelsClient("https://cloud.example", async (url, init) => {
       if (String(url).endsWith("/api/billing/subscription")) {
         return Response.json({ data: { window_subscription: { active: true, models: [
@@ -280,7 +286,7 @@ describe("desktop free cloud connection", () => {
         ] } } });
       }
       if (String(url).endsWith("/api/credential")) {
-        return Response.json({ data: { base_url: "https://relay.example/v1", api_key: "managed-relay-credential" } });
+        return Response.json({ data: { base_url: "https://relay.example/v1", api_key: "legacy-key", wallet_key: "wallet-key", subscription_key: `subscription-key-${++credentialReads}` } });
       }
       return base(url, init);
     });
@@ -291,18 +297,28 @@ describe("desktop free cloud connection", () => {
     await syncSubscriptionProvider(runtime, cloud);
     const model = runtime.getModel(SUBSCRIPTION_PROVIDER, "chat-model")!;
     expect(model).toMatchObject({ name: "chat-model · ×2", contextWindow: 32_768, maxTokens: 4_096 });
+    const context = { messages: [{ role: "user" as const, content: "Hello", timestamp: 1 }] };
     const fetchRelay = vi.fn<typeof fetch>(async (url, init) => {
       const outgoing = new Request(url, init);
       expect(outgoing.url).toBe("https://relay.example/v1/chat/completions");
-      expect(outgoing.headers.get("authorization")).toBe("Bearer managed-relay-credential");
       expect(outgoing.redirect).toBe("error");
+      if (fetchRelay.mock.calls.length === 1) {
+        expect(outgoing.headers.get("authorization")).toBe("Bearer subscription-key-1");
+        return Response.json({ error: { message: "invalid key" } }, { status: 401 });
+      }
+      expect(outgoing.headers.get("authorization")).toBe("Bearer subscription-key-2");
       return Response.json({ error: { message: "limit reached" } }, {
         status: 429, headers: { "x-subscription-limit": "weekly", "retry-after": "120" },
       });
     });
-    const result = await runtime.streamSimple(model, { messages: [{ role: "user", content: "Hello", timestamp: 1 }] }, { fetch: fetchRelay }).result();
-    expect(result).toMatchObject({ stopReason: "error", errorMessage: "Subscription weekly limit reached. Resets in 2 min." });
+    const rejected = await runtime.streamSimple(model, context, { fetch: fetchRelay }).result();
+    expect(rejected).toMatchObject({ stopReason: "error", errorMessage: expect.stringContaining("Try again") });
     expect(fetchRelay).toHaveBeenCalledTimes(1);
+
+    const result = await runtime.streamSimple(model, context, { fetch: fetchRelay }).result();
+    expect(result).toMatchObject({ stopReason: "error", errorMessage: "Subscription weekly limit reached. Resets in 2 min." });
+    expect(fetchRelay).toHaveBeenCalledTimes(2);
+    expect(credentialReads).toBe(2);
     await cloud.setSession(null);
     await syncSubscriptionProvider(runtime, cloud);
     expect(runtime.getModel(SUBSCRIPTION_PROVIDER, "chat-model")).toBeUndefined();

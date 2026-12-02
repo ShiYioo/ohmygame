@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { BUILTIN_CLOUD_CATALOG, type Cloud3DRequest, type CloudCatalog, type CloudConnectionState, type CloudGenerationJob, type CloudQuotaSnapshot, type CloudSubscriptionSnapshot } from "../shared/cloud-models.js";
+import { BUILTIN_CLOUD_CATALOG, hasActiveCloudSubscription, type Cloud3DRequest, type CloudCatalog, type CloudConnectionState, type CloudGenerationJob, type CloudQuotaSnapshot, type CloudSubscriptionSnapshot } from "../shared/cloud-models.js";
 import type { MediaModelCatalog, Model3DModel, ProviderSummary } from "../shared/contracts.js";
 import { Model3DGenerationError, readModel3DResult, type Model3DGenerationInput, type Model3DGenerator } from "./model3d.js";
 
@@ -123,26 +123,29 @@ export class CloudModelsClient implements Model3DGenerator {
     }
   }
   async subscriptionRelay(model: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const session = this.session;
     if (!session) throw new Error("Sign in to use subscription models.");
     const subscription = (await this.subscription(false, session.userId))?.window_subscription;
-    if (this.session !== session || !subscription?.active || !subscription.models.some(({ id }) => id === model)) {
+    if (this.session !== session || !subscription || !hasActiveCloudSubscription(subscription) || !subscription.models.some(({ id }) => id === model)) {
       throw new Error("This model is not available with the current subscription.");
     }
     const token = session.token;
     let credential = this.chatCredential;
     if (credential?.token !== token || credential.until <= Date.now()) {
-      const request = this.json<{ data: { base_url: string; api_key: string } }>("/api/credential", session, {
+      const request = this.json<{ data: { base_url: string; subscription_key?: string; wallet_key?: string; api_key?: string } }>("/api/credential", session, {
         method: "POST",
         signal: AbortSignal.timeout(15_000),
       }).then(({ data }) => {
+        // Older Cloud deployments supplied api_key as the subscription key.
+        const apiKey = data.subscription_key ?? data.api_key;
         const url = new URL(data.base_url);
         const local = ["localhost", "127.0.0.1", "[::1]"];
         const localRelay = url.protocol === "http:" && local.includes(url.hostname) && local.includes(new URL(this.apiUrl).hostname);
-        if ((!localRelay && url.protocol !== "https:") || url.username || url.password || url.search || url.hash || !data.api_key) {
+        if ((!localRelay && url.protocol !== "https:") || url.username || url.password || url.search || url.hash || !apiKey?.trim() || apiKey === data.wallet_key) {
           throw new Error("Cloud returned an invalid model relay credential.");
         }
-        return { baseUrl: url.href.replace(/\/$/, ""), apiKey: data.api_key };
+        return { baseUrl: url.href.replace(/\/$/, ""), apiKey };
       }).catch((cause) => {
         if (this.chatCredential?.request === request) this.chatCredential = undefined;
         throw cause;
@@ -153,9 +156,16 @@ export class CloudModelsClient implements Model3DGenerator {
     const result = await credential.request;
     const combined = signal ? AbortSignal.any([signal, session.controller.signal]) : session.controller.signal;
     combined.throwIfAborted();
-    return { ...result, signal: combined, finished: () => {
-      if (this.session === session) this.subscriptionSnapshot = undefined;
-    } };
+    return {
+      ...result,
+      signal: combined,
+      invalidateCredential: () => {
+        if (this.chatCredential === credential) this.chatCredential = undefined;
+      },
+      finished: () => {
+        if (this.session === session) this.subscriptionSnapshot = undefined;
+      },
+    };
   }
   hasProvider(providerId: string): boolean { return this.metadata.providers.some((provider) => provider.id === providerId); }
   /**

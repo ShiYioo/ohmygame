@@ -1,10 +1,10 @@
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import type { CloudSubscriptionSnapshot } from "../shared/cloud-models.js";
+import { hasActiveCloudSubscription, SUBSCRIPTION_PROVIDER, type CloudSubscriptionSnapshot } from "../shared/cloud-models.js";
 import type { CloudModelsClient } from "./cloud-models.js";
 
-export const SUBSCRIPTION_PROVIDER = "ohmygame-subscription";
+export { SUBSCRIPTION_PROVIDER };
 
 export async function syncSubscriptionProvider(runtime: ModelRuntime, cloud: CloudModelsClient): Promise<void> {
   registerSubscriptionProvider(runtime, cloud, await cloud.subscription().catch(() => null));
@@ -12,7 +12,7 @@ export async function syncSubscriptionProvider(runtime: ModelRuntime, cloud: Clo
 
 export function registerSubscriptionProvider(runtime: ModelRuntime, cloud: CloudModelsClient, snapshot?: CloudSubscriptionSnapshot | null): void {
   const subscription = snapshot?.window_subscription;
-  const models = subscription?.active ? subscription.models : [];
+  const models = subscription && hasActiveCloudSubscription(subscription) ? subscription.models : [];
   const configured = runtime.getRegisteredProviderConfig(SUBSCRIPTION_PROVIDER);
   if (!models.length) {
     if (configured) runtime.unregisterProvider(SUBSCRIPTION_PROVIDER);
@@ -47,7 +47,7 @@ export function registerSubscriptionProvider(runtime: ModelRuntime, cloud: Cloud
       void (async () => {
         const relay = await cloud.subscriptionRelay(model.id, options?.signal);
         try {
-          let limitMessage: string | undefined;
+          let relayMessage: string | undefined;
           const request = streamSimple({ ...model, api: "openai-completions", baseUrl: relay.baseUrl }, context, {
             ...options,
             apiKey: relay.apiKey,
@@ -56,17 +56,20 @@ export function registerSubscriptionProvider(runtime: ModelRuntime, cloud: Cloud
             fetch: async (input, init) => {
               const response = await (options?.fetch ?? fetch)(input, { ...init, redirect: "error" });
               const limit = response.headers.get("x-subscription-limit");
-              if (response.status === 429 && (limit === "five_hour" || limit === "weekly")) {
+              if (response.status === 401) {
+                relay.invalidateCredential();
+                relayMessage = "The subscription key is no longer valid. Try again to get a new key.";
+              } else if (response.status === 429 && (limit === "five_hour" || limit === "weekly")) {
                 const retryAfter = Number(response.headers.get("retry-after"));
                 const window = limit === "five_hour" ? "5-hour" : "weekly";
                 const reset = retryAfter > 0 ? ` Resets in ${Math.ceil(retryAfter / 60)} min.` : "";
-                limitMessage = `Subscription ${window} limit reached.${reset}`;
+                relayMessage = `Subscription ${window} limit reached.${reset}`;
               }
               return response;
             },
           });
           for await (const event of request) {
-            if (event.type === "error" && limitMessage) event.error.errorMessage = limitMessage;
+            if (event.type === "error" && relayMessage) event.error.errorMessage = relayMessage;
             events.push(event);
           }
           events.end(await request.result());

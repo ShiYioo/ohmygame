@@ -25,18 +25,20 @@ import { ExternalAgentsSettings } from "./external-agents-settings.js";
 import { readNotificationSettings, setNotificationSettings, useNotificationPermission, type NotificationSettings as NotificationPreferences } from "./agent-notifications.js";
 import { language, readLanguagePreference, setLanguagePreference, t, type LanguagePreference } from "./i18n.js";
 import { ChangelogPanel } from "./changelog-panel.js";
-import { exportDiagnostics, getCloudSubscription, getProjectLocation, listPluginThemes, setProjectLocation } from "./api.js";
-import type { CloudSubscriptionSnapshot } from "../shared/cloud-models.js";
+import { exportDiagnostics, getCloudSubscription, getProjectLocation, listPluginThemes, notifyAgentModelsChanged, setProjectLocation } from "./api.js";
+import { hasActiveCloudSubscription, type CloudSubscriptionSnapshot } from "../shared/cloud-models.js";
 import { readGeneralPreferences, setGeneralPreference, type GeneralPreferences } from "./general-preferences.js";
 import { Badge, Button, Disclosure, Progress, SegmentedControl, Select, Spinner, Switch, Tooltip } from "./ui/index.js";
 import { SettingsGroup, SettingsNote, SettingsRow } from "./settings-parts.js";
 import { FileHistoryAutoClear } from "./project-file-history.js";
 import { ExternalLinkFallback, useExternalLink } from "./external-link.js";
+import { followProviderSettings } from "./model-settings-events.js";
 import { TokenUsage } from "./usage-stats.js";
 import "./settings.css";
 import { readUsageDataEnabled, setUsageDataEnabled } from "./analytics.js";
 
-const BILLING_DASHBOARD_URL = "https://account.ohmygame.ai/account/billing";
+const BILLING_DASHBOARD_URL = "https://account.ohmygame.ai/billing";
+const SUBSCRIPTION_PLANS_URL = "https://account.ohmygame.ai/plans";
 const billingDate = new Intl.DateTimeFormat(language, { dateStyle: "medium", timeStyle: "short" });
 const billingPercent = new Intl.NumberFormat(language, { style: "percent", maximumFractionDigits: 1 });
 const LANGUAGE_OPTIONS: readonly { value: LanguagePreference; label: string }[] = [
@@ -477,27 +479,58 @@ function AccountSettings() {
 function BillingSettings() {
   const auth = useAuth();
   const link = useExternalLink();
-  const userId = auth.state.status === "signed-in" ? auth.state.user.id : undefined;
+  if (auth.state.status !== "signed-in") {
+    const loading = auth.state.status === "loading";
+    return <SettingsGroup>
+      <SettingsRow title={loading ? t("common.loading") : t("settings.billing.signInHint")}>
+        <Button disabled={loading} onClick={auth.openSignIn}>{t("common.signIn")}</Button>
+      </SettingsRow>
+    </SettingsGroup>;
+  }
+  const userId = auth.state.user.id;
   return <BillingSubscription key={userId} userId={userId} link={link} />;
 }
 
-function BillingSubscription({ userId, link }: { userId?: string; link: ReturnType<typeof useExternalLink> }) {
+function BillingSubscription({ userId, link }: { userId: string; link: ReturnType<typeof useExternalLink> }) {
   const [subscription, setSubscription] = useState<CloudSubscriptionSnapshot | null>();
-  const [loading, setLoading] = useState(Boolean(userId));
+  const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
   const [refresh, setRefresh] = useState(0);
   useEffect(() => {
-    if (!userId) return;
     let active = true;
-    setLoading(true);
-    setFailed(false);
-    void getCloudSubscription(userId, refresh > 0).then((value) => { if (active) setSubscription(value); }, () => { if (active) setFailed(true); })
-      .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
+    let force = refresh > 0;
+    const stopFollowing = followProviderSettings(async () => {
+      const forced = force;
+      force = false;
+      if (forced) setLoading(true);
+      try {
+        const value = await getCloudSubscription(userId, forced);
+        if (!active) return;
+        setSubscription(value);
+        setFailed(value === null);
+        if (forced && value) notifyAgentModelsChanged();
+      } catch {
+        if (active) setFailed(true);
+      } finally {
+        if (active) setLoading(false);
+      }
+    });
+    return () => {
+      active = false;
+      stopFollowing();
+    };
   }, [userId, refresh]);
   const plan = subscription?.window_subscription;
+  const current = subscription?.current;
+  const activation = subscription?.activation;
+  const payment = subscription?.payment_issue;
+  const availablePlan = plan && hasActiveCloudSubscription(plan) ? plan : undefined;
+  const date = current?.renews_at ? Date.parse(current.renews_at) : (availablePlan?.expires_at ?? 0) * 1_000;
+  const dateLabel = current?.managed_by === "stripe" && !current.cancel_at_period_end && !payment
+    ? "settings.billing.renewsAt" : "settings.billing.expiresAt";
+  const viewPlans = Boolean(subscription) && !availablePlan && !activation && !payment;
   return (
-    <SettingsGroup>
+    <SettingsGroup label={t("settings.billing.membership")}>
       <div className="settings-billing-subscription">
         <header className="settings-billing-header">
           <div className="settings-billing-plan">
@@ -505,24 +538,29 @@ function BillingSubscription({ userId, link }: { userId?: string; link: ReturnTy
             <h2 aria-live="polite">
               {loading && !subscription ? t("common.loading")
                 : failed && !subscription ? t("settings.billing.unavailable")
-                  : plan?.plan_title ?? t("settings.billing.noPlan")}
+                  : (availablePlan ? current?.plan_name ?? availablePlan.plan_title ?? t("settings.billing.membership")
+                    : activation?.plan_name ?? payment?.plan_name ?? t("settings.billing.noPlan"))}
             </h2>
-            {plan?.active && plan.expires_at ? (
-              <span>{t("settings.billing.expiresAt", { date: billingDate.format(plan.expires_at * 1_000) })}</span>
+            {availablePlan && Number.isFinite(date) && date > 0 ? (
+              <span>{t(dateLabel, { date: billingDate.format(date) })}</span>
             ) : null}
+            {availablePlan && current?.managed_by === "admin" ? <span>{t("settings.billing.adminGranted")}</span> : null}
           </div>
-          {userId ? (
-            <Button size="sm" variant="ghost" icon={<RefreshCw size="sm" />} disabled={loading}
-              onClick={() => setRefresh((value) => value + 1)}>
-              {t("common.refresh")}
-            </Button>
-          ) : null}
+          <Button size="sm" variant="ghost" icon={<RefreshCw size="sm" />} disabled={loading}
+            onClick={() => setRefresh((value) => value + 1)}>
+            {t("common.refresh")}
+          </Button>
         </header>
         {failed && subscription ? <SettingsNote tone="danger">{t("settings.billing.refreshFailed")}</SettingsNote> : null}
-        {plan?.active ? <CloudSubscriptionUsage plan={plan} /> : null}
+        {payment ? <SettingsNote tone="danger">{t("settings.billing.paymentIssue")}</SettingsNote>
+          : activation ? <SettingsNote>{t("settings.billing.activating")}</SettingsNote> : null}
+        {availablePlan ? <CloudSubscriptionUsage plan={availablePlan} /> : null}
       </div>
-      <SettingsRow className="settings-billing-dashboard" title={t("settings.billing.manage")} description={t("settings.billing.description")}>
-        <Button size="sm" icon={<ExternalLink size="sm" />} onClick={() => void link.open(BILLING_DASHBOARD_URL)}>{t("settings.billing.open")}</Button>
+      <SettingsRow className="settings-billing-dashboard" title={t(viewPlans ? "settings.billing.viewPlans" : "settings.billing.manage")}
+        description={t(viewPlans ? "settings.billing.plansHint" : "settings.billing.description")}>
+        <Button size="sm" icon={<ExternalLink size="sm" />} onClick={() => void link.open(viewPlans ? SUBSCRIPTION_PLANS_URL : BILLING_DASHBOARD_URL)}>
+          {t(viewPlans ? "settings.billing.viewPlans" : "settings.billing.open")}
+        </Button>
       </SettingsRow>
       <ExternalLinkFallback url={link.failedUrl} />
     </SettingsGroup>

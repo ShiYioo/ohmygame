@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { isAgentRuntimeId, type AccountProfileIds } from "../shared/agent-runtimes.js";
+import { SUBSCRIPTION_PROVIDER } from "../shared/cloud-models.js";
 import type { AgentModelCatalog, AgentModelRef } from "../shared/contracts.js";
 import { listModels, waitForRuntime } from "./api.js";
 import { subscribeAgentModelsChanged } from "./model-settings-events.js";
@@ -81,6 +82,11 @@ function observeCatalogChanges(): void {
   if (observing) return;
   observing = true;
   subscribeAgentModelsChanged(invalidateCatalogs);
+  window.addEventListener("focus", () => {
+    for (const entry of catalogs.values()) {
+      if (entry.options.agentRuntimes && entry.listeners.size) load(entry);
+    }
+  });
   let generation = runtimeConnection().generation;
   subscribeRuntimeConnection(() => {
     const runtime = runtimeConnection();
@@ -133,7 +139,8 @@ export function useAgentModels(options: { agentRuntimes?: boolean; accountProfil
 export function useTextModels(): AgentModelCatalogState {
   const catalog = useAgentModels({ agentRuntimes: true });
   return useMemo(() => {
-    const models = catalog.models.filter((model) => !isAgentRuntimeId(model.provider) || model.standalone);
+    const models = catalog.models.filter((model) => model.provider !== SUBSCRIPTION_PROVIDER &&
+      (!isAgentRuntimeId(model.provider) || model.standalone));
     const find = (ref: AgentModelRef | undefined) => ref && models.find((model) => model.provider === ref.provider && model.id === ref.id);
     const chosen = find(catalog.textDefaultModel) ?? find(catalog.defaultModel) ?? models[0];
     const { defaultModel, defaultNativeReasoningLevel, textDefaultModel: _text, ...rest } = catalog;

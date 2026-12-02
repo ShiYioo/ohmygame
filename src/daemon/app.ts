@@ -768,7 +768,8 @@ export function createApp(options: AppOptions = {}) {
   // models and the coding agents' that can run sealed.
   const textModels = new TextModels({
     runtime: getModelRuntime,
-    piModels: async (runtime) => resolveModels(runtime, (await runtime.getAvailable()).filter((model) => providerEnabled(model.provider)))
+    piModels: async (runtime) => resolveModels(runtime, (await runtime.getAvailable()).filter((model) =>
+      model.provider !== SUBSCRIPTION_PROVIDER && providerEnabled(model.provider)))
       .filter((model) => providerModelSettings.isVisible(model)),
     piDefault: () => configuredDefaultModel(dataDirectory, piAgentDirectory),
     // Either field set by the project makes the default its own; the other may come from the app's.
@@ -4358,7 +4359,10 @@ export function createApp(options: AppOptions = {}) {
     const nativeDefault = nativeDefaults ? findAgentModel(agents.models, nativeDefaults.model) : undefined;
     // What answers outside a conversation by default, as TextModels chooses it without a project.
     const textDefault = request.query.runtimes === "1"
-      ? (nativeDefault?.standalone ? nativeDefault : undefined) ?? defaultModel ?? models[0] ?? agents.models.find((model) => model.standalone)
+      ? (nativeDefault?.standalone ? nativeDefault : undefined)
+        ?? (defaultModel?.provider === SUBSCRIPTION_PROVIDER ? undefined : defaultModel)
+        ?? models.find((model) => model.provider !== SUBSCRIPTION_PROVIDER)
+        ?? agents.models.find((model) => model.standalone)
       : undefined;
     return {
       models: [...models.map(summary), ...agents.models],
