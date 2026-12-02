@@ -6,7 +6,7 @@ import { PluginAddDialog } from "../src/renderer/plugin-add-dialog.js";
 import type { MarketPlugin, PluginAddPreview } from "../src/shared/plugins.js";
 
 const preview: PluginAddPreview = {
-  source: { type: "npm", name: "@acme/maker", registry: "npmmirror", version: "1.0.0" },
+  source: { type: "market", id: "acme/maker", version: "1.0.0" },
   digest: "d".repeat(64),
   id: "acme/maker",
   version: "1.0.0",
@@ -17,13 +17,13 @@ const preview: PluginAddPreview = {
   adds: { projectTypes: [], panels: ["Board"], commands: ["Open board"], mcpServers: ["API"], modelProviders: [], agents: [], tools: 0, skills: 2, instructions: "Read the project first.\nKeep café and 中文 names." },
   settings: true,
   installedVersions: [],
-  origin: { type: "npm", package: "@acme/maker", version: "1.0.0", registry: "npmmirror" },
+  origin: { type: "github", repository: "acme/maker", commit: "c".repeat(40), release: "v1.0.0" },
 };
 
 let container: HTMLDivElement;
 let root: Root;
 let requests: Array<{ route: string; body: unknown }>;
-let answer: (route: string) => Response;
+let answer: (route: string, body: unknown) => Response;
 const onClose = vi.fn();
 const onAdded = vi.fn();
 
@@ -35,8 +35,9 @@ beforeEach(() => {
   onAdded.mockReset();
   vi.stubGlobal("fetch", vi.fn(async (input: string, init: RequestInit = {}) => {
     const route = input.replace(/^\/api/, "");
-    requests.push({ route, body: typeof init.body === "string" ? JSON.parse(init.body) : init.body });
-    return answer(route);
+    const body = typeof init.body === "string" ? JSON.parse(init.body) : init.body;
+    requests.push({ route, body });
+    return answer(route, body);
   }));
   container = document.createElement("div");
   document.body.append(container);
@@ -56,6 +57,7 @@ const type = (input: HTMLInputElement, value: string) => act(async () => {
 });
 const submit = () => act(async () => document.querySelector<HTMLFormElement>("#plugin-add-form")!.requestSubmit());
 const tab = (label: string) => act(async () => [...dialog().querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((item) => item.textContent === label)!.click());
+const repository = () => dialog().querySelector<HTMLInputElement>('input[type="url"]')!;
 const button = (label: string) => [...dialog().querySelectorAll<HTMLButtonElement>("button")].find((item) => item.textContent === label)!;
 
 describe("PluginAddDialog", () => {
@@ -63,7 +65,7 @@ describe("PluginAddDialog", () => {
     const refuse = async (code: string | undefined, error = "Refused in English.") => {
       answer = () => Response.json({ error, ...(code ? { code } : {}) }, { status: 400 });
       await act(async () => root.render(<PluginAddDialog key={Math.random()} onClose={onClose} onAdded={onAdded} />));
-      await type(dialog().querySelector<HTMLInputElement>('input[placeholder="@publisher/plugin"]')!, "@acme/maker");
+      await type(repository(), "https://github.com/acme/maker");
       await submit();
     };
     afterEach(() => {
@@ -100,45 +102,24 @@ describe("PluginAddDialog", () => {
   it("shows what a package does before anything is added, then adds exactly what was reviewed", async () => {
     await open();
     expect(button("Continue").disabled).toBe(true);
-    await type(dialog().querySelector<HTMLInputElement>('input[placeholder="@publisher/plugin"]')!, " @acme/maker ");
+    await type(repository(), " https://github.com/acme/maker ");
     await submit();
-    expect(requests).toEqual([{ route: expect.stringMatching(/^\/plugin-sources\/inspect/), body: { source: { type: "npm", name: "@acme/maker", registry: expect.any(String) } } }]);
+    expect(requests).toEqual([{ route: expect.stringMatching(/^\/plugin-sources\/inspect/), body: { source: { type: "github", url: "https://github.com/acme/maker" } } }]);
     expect(onAdded).not.toHaveBeenCalled();
     const text = dialog().textContent!;
     expect(document.querySelector(".ui-dialog-title")?.textContent).toBe("Add Maker?");
-    for (const shown of ["acme/maker 1.0.0", "@acme/maker", "Connect to these sites", "api.example.com", "PanelBoard", "CommandOpen board", "MCP serviceAPI", "2 skills", "Adding it allows what it asks for", "settings to fill in", "doesn't review"])
+    for (const shown of ["acme/maker 1.0.0", "github.com/acme/maker · v1.0.0", "Connect to these sites", "api.example.com", "PanelBoard", "CommandOpen board", "MCP serviceAPI", "2 skills", "Adding it allows what it asks for", "settings to fill in", "doesn't review"])
       expect(text, shown).toContain(shown);
     expect(text).not.toContain("runs its own code");
     expect(dialog().querySelector(".plugin-instructions")?.textContent).toBe(preview.adds.instructions);
     await submit();
-    expect(requests[1]).toEqual({ route: "/plugin-sources/install", body: { source: preview.source, digest: preview.digest } });
+    expect(requests[1]).toEqual({ route: "/plugin-sources/install?locale=en", body: { source: preview.source, digest: preview.digest } });
     expect(onAdded).toHaveBeenCalledWith("acme/maker");
   });
 
-  it("adds from another registry by its address, and starts there next time, market cards too", async () => {
-    try {
-      await open();
-      await act(async () => dialog().querySelector<HTMLButtonElement>('[role="combobox"]')!.click());
-      await act(async () => [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((item) => item.textContent === "Another registry…")!.click());
-      await type(dialog().querySelector<HTMLInputElement>('input[placeholder="@publisher/plugin"]')!, "@acme/maker");
-      const address = dialog().querySelector<HTMLInputElement>('input[placeholder="https://registry.example.com"]')!;
-      await type(address, "http://registry.example.com");
-      await submit();
-      expect(requests).toEqual([]);
-      expect(dialog().textContent).toContain("Enter the registry's address over HTTPS");
-      await type(address, "https://registry.example.com/npm/");
-      await submit();
-      expect(requests[0]!.body).toEqual({ source: { type: "npm", name: "@acme/maker", registry: "https://registry.example.com/npm" } });
-      await act(async () => root.unmount());
-      root = createRoot(container);
-      await open();
-      expect(dialog().querySelector<HTMLInputElement>('input[placeholder="https://registry.example.com"]')!.value).toBe("https://registry.example.com/npm");
-      const card: MarketPlugin = { id: "acme/maker", package: "@acme/maker", version: "1.2.0", displayName: "Maker", description: "Makes things", asks: [], adds: {}, featured: false, sourceVerified: false };
-      await act(async () => root.render(<PluginAddDialog key="listed" listed={card} onClose={onClose} onAdded={onAdded} />));
-      expect(requests.at(-1)!.body).toMatchObject({ source: { registry: "https://registry.example.com/npm", market: true } });
-    } finally {
-      localStorage.removeItem("ohmygame.pluginRegistry");
-    }
+  it("adds from GitHub or this computer, no longer from npm", async () => {
+    await open();
+    expect([...dialog().querySelectorAll('[role="tab"]')].map((item) => item.textContent)).toEqual(["GitHub", "This computer"]);
   });
 
   it("says what adding does to versions already installed", async () => {
@@ -152,6 +133,8 @@ describe("PluginAddDialog", () => {
     expect(text).toContain("on in every project it suits once you add it");
     expect(text).toContain("Version 1.0.0 is already installed, with these same contents");
     expect(text).toContain("This replaces version 0.9.0");
+    // The same version again isn't an update.
+    expect(document.querySelector(".ui-dialog-title")?.textContent).toBe("Add Maker?");
   });
 
   it("doesn't change source while one is being read", async () => {
@@ -159,10 +142,10 @@ describe("PluginAddDialog", () => {
     answer = () => undefined as unknown as Response;
     vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => { finish = resolve; })));
     await open();
-    await type(dialog().querySelector<HTMLInputElement>('input[placeholder="@publisher/plugin"]')!, "@acme/maker");
+    await type(repository(), "https://github.com/acme/maker");
     await submit();
-    await tab("GitHub");
-    expect(dialog().querySelector('input[type="url"]')).toBeNull();
+    await tab("This computer");
+    expect(dialog().querySelector('input[type="file"]')).toBeNull();
     await act(async () => finish(Response.json(preview)));
     expect(document.querySelector(".ui-dialog-title")?.textContent).toBe("Add Maker?");
   });
@@ -170,14 +153,14 @@ describe("PluginAddDialog", () => {
   it("stays on the review with the reason when adding fails, and Back returns to the source", async () => {
     answer = (route) => route.includes("inspect") ? Response.json(preview) : Response.json({ error: "This package changed after you reviewed it. Review it again." }, { status: 400 });
     await open();
-    await type(dialog().querySelector<HTMLInputElement>('input[placeholder="@publisher/plugin"]')!, "@acme/maker");
+    await type(repository(), "https://github.com/acme/maker");
     await submit();
     await submit();
     expect(onAdded).not.toHaveBeenCalled();
     expect(dialog().querySelector('[role="alert"]')?.textContent).toContain("changed after you reviewed it");
     await act(async () => button("Back").click());
     expect(dialog().querySelector('[role="alert"]')).toBeNull();
-    expect(dialog().querySelector<HTMLInputElement>('input[placeholder="@publisher/plugin"]')!.value).toBe("@acme/maker");
+    expect(repository().value).toBe("https://github.com/acme/maker");
     await act(async () => button("Cancel").click());
     expect(onClose).toHaveBeenCalledOnce();
   });
@@ -219,10 +202,35 @@ describe("PluginAddDialog", () => {
       answer = () => Response.json({ ...preview, asks: ["native"], source: { type: "directory", path: "/plugins/maker" }, origin: undefined });
       await open();
       await tab("This computer");
-      await act(async () => button("Choose a folder…").click());
+      await act(async () => button("Choose a folder").click());
+      expect(requests).toEqual([]);
+      expect(dialog().textContent).toContain("/plugins/maker");
+      await submit();
       expect(requests[0]!.body).toEqual({ source: { type: "directory", path: "/plugins/maker" } });
       expect(dialog().textContent).toContain("/plugins/maker");
       expect(dialog().querySelector('[role="alert"]')?.textContent).toContain("It runs its own code on this computer");
+    } finally {
+      Object.assign(window, { ohMyGameDesktop: undefined });
+    }
+  });
+
+  it("reads a chosen folder with Development as it is on Continue, and says what to do for OhMyGame's own", async () => {
+    const selectPluginDirectory = vi.fn(async () => "/plugins/pixellab");
+    Object.assign(window, { ohMyGameDesktop: { selectPluginDirectory } });
+    try {
+      answer = (_route, body) => (body as { source: { development?: true } }).source.development
+        ? Response.json({ ...preview, id: "ohmygame/pixellab", source: { type: "directory", path: "/plugins/pixellab", development: true }, origin: { type: "development", folder: "/plugins/pixellab" } })
+        : Response.json({ error: "Plugins added from outside the app can't use the publisher \"ohmygame\" unless they come from the plugin market: ohmygame/pixellab", code: "official-publisher" }, { status: 400 });
+      await open();
+      await tab("This computer");
+      await act(async () => button("Choose a folder").click());
+      await submit();
+      expect(dialog().querySelector('[role="alert"]')?.textContent).toContain("turn on Development and continue");
+      await act(async () => dialog().querySelector<HTMLElement>('[role="checkbox"], input[type="checkbox"]')!.click());
+      expect(dialog().querySelector('[role="alert"]')).toBeNull();
+      await submit();
+      expect(requests.at(-1)!.body).toEqual({ source: { type: "directory", path: "/plugins/pixellab", development: true } });
+      expect(dialog().textContent).toContain("/plugins/pixellab · In development");
     } finally {
       Object.assign(window, { ohMyGameDesktop: undefined });
     }
@@ -239,16 +247,16 @@ describe("PluginAddDialog", () => {
     await submit();
     expect(requests[0]!.body).toEqual({ source: { type: "directory", path: "/plugins/maker", development: true } });
     expect(dialog().textContent).toContain("/plugins/maker · In development");
-    expect(dialog().textContent).toContain("added again whenever a file in the folder changes");
+    expect(dialog().textContent).toContain("reloads whenever a file in the folder changes");
     await submit();
-    expect(requests.at(-1)).toMatchObject({ route: "/plugin-sources/install", body: { source: { type: "directory", path: "/plugins/maker", development: true }, digest: preview.digest } });
+    expect(requests.at(-1)).toMatchObject({ route: "/plugin-sources/install?locale=en", body: { source: { type: "directory", path: "/plugins/maker", development: true }, digest: preview.digest } });
   });
 
   it("opens on the review of an update from where a plugin came from, marking only what it newly asks for", async () => {
     answer = (route) => route.includes("inspect")
       ? Response.json({ ...preview, version: "1.1.0", asks: ["network:api.example.com", "secrets"], installedVersions: ["1.0.0"], newAsks: ["secrets"] })
       : Response.json({ id: preview.id, version: "1.1.0" }, { status: 201 });
-    const source = { type: "npm", name: "@acme/maker", registry: "npmjs", version: "1.1.0" } as const;
+    const source = { type: "market", id: "acme/maker", version: "1.1.0" } as const;
     await act(async () => root.render(<PluginAddDialog source={source} onClose={onClose} onAdded={onAdded} />));
     expect(requests[0]).toMatchObject({ route: "/plugin-sources/inspect?locale=en", body: { source } });
     expect(dialog().querySelector('[role="tab"]')).toBeNull();
@@ -257,20 +265,32 @@ describe("PluginAddDialog", () => {
     expect(items).toContain("Keep keys and sign-insNew");
     expect(dialog().querySelector(".plugin-capability-items code.is-new")).toBeNull();
     expect(dialog().textContent).toContain("You'll be asked to allow only what's new.");
-    await act(async () => button("Add plugin").click());
+    expect(document.querySelector(".ui-dialog-title")?.textContent).toBe("Update Maker to 1.1.0?");
+    await act(async () => button("Update").click());
+    expect(onAdded).toHaveBeenCalledWith("acme/maker");
+  });
+
+  it("uses an already-inspected preview without inspecting again", async () => {
+    const preRead: PluginAddPreview = { ...preview, version: "1.1.0", asks: ["network:api.example.com", "secrets"], installedVersions: ["1.0.0"], newAsks: ["secrets"] };
+    await act(async () => root.render(<PluginAddDialog source={preRead.source} preview={preRead} onClose={onClose} onAdded={onAdded} />));
+    expect(requests).toEqual([]);
+    expect(document.querySelector(".ui-dialog-title")?.textContent).toBe("Update Maker to 1.1.0?");
+    expect(dialog().textContent).toContain("You'll be asked to allow only what's new.");
+    await act(async () => button("Update").click());
+    expect(requests).toEqual([{ route: "/plugin-sources/install?locale=en", body: { source: preRead.source, digest: preRead.digest } }]);
     expect(onAdded).toHaveBeenCalledWith("acme/maker");
   });
 
   describe("for a plugin on the market", () => {
     const listed: MarketPlugin = {
-      id: "acme/maker", package: "@acme/maker", version: "1.2.0", displayName: "Maker", description: "Makes things", asks: [],
+      id: "acme/maker", version: "1.2.0", displayName: "Maker", description: "Makes things", asks: [],
       adds: { skills: 2, mcpServers: 1 }, featured: false, sourceVerified: true, repository: "https://github.com/acme/maker",
     };
     const openListed = (plugin = listed) => act(async () => root.render(<PluginAddDialog listed={plugin} onClose={onClose} onAdded={onAdded} />));
 
     it("opens on the review of that exact version, with where its source is", async () => {
       await openListed();
-      expect(requests[0]).toMatchObject({ route: "/plugin-sources/inspect?locale=en", body: { source: { type: "npm", name: "@acme/maker", version: "1.2.0", market: true } } });
+      expect(requests[0]).toMatchObject({ route: "/plugin-sources/inspect?locale=en", body: { source: { type: "market", id: "acme/maker", version: "1.2.0" } } });
       expect(dialog().querySelector('[role="tab"]')).toBeNull();
       const link = dialog().querySelector<HTMLAnchorElement>('a[href="https://github.com/acme/maker"]')!;
       expect(link.textContent).toContain("acme/maker");
@@ -298,12 +318,12 @@ describe("PluginAddDialog", () => {
     it("adds what was reviewed, sending back its digest", async () => {
       await openListed();
       await act(async () => button("Add plugin").click());
-      expect(requests.at(-1)).toMatchObject({ route: "/plugin-sources/install", body: { digest: preview.digest } });
+      expect(requests.at(-1)).toMatchObject({ route: "/plugin-sources/install?locale=en", body: { digest: preview.digest } });
       expect(onAdded).toHaveBeenCalledWith("acme/maker");
     });
 
     it("shows why a package couldn't be read", async () => {
-      answer = () => Response.json({ error: "@acme/maker 1.2.0 was blocked: steals keys" }, { status: 400 });
+      answer = () => Response.json({ error: "acme/maker 1.2.0 was blocked: steals keys" }, { status: 400 });
       await openListed();
       expect(dialog().textContent).toContain("was blocked: steals keys");
       expect(button("Continue")).toBeUndefined();

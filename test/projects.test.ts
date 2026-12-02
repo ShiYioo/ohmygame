@@ -1,8 +1,10 @@
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { ProjectManager, projectFolderType } from "../src/daemon/projects.js";
+import { STORY_GUIDES } from "../src/daemon/story-guides.js";
 
 describe("Web Game project codebase", () => {
   it("persists name ownership and leaves legacy projects unchanged", async () => {
@@ -118,6 +120,28 @@ describe("Web Game project codebase", () => {
     const copy = await manager.duplicate(project.id);
     expect(await readFile(path.join(copy.workspacePath, "canvas/jobs.json"), "utf8")).toBe(history);
   });
+  it("starts a General project in an engine's folder with the web preview off", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "ohmygame-engine-folder-"));
+    const manager = new ProjectManager(directory);
+    // As an installed engine plugin's `activation.files` recognize it.
+    manager.recognizesEngine = async (folder) => existsSync(path.join(folder, "ProjectSettings/ProjectVersion.txt"));
+    const folder = async (files: Record<string, string>) => {
+      const root = await mkdtemp(path.join(tmpdir(), "ohmygame-engine-workspace-"));
+      for (const [name, text] of Object.entries(files)) {
+        await mkdir(path.dirname(path.join(root, name)), { recursive: true });
+        await writeFile(path.join(root, name), text);
+      }
+      return root;
+    };
+    expect((await manager.create("Unity", "general", await folder({ "ProjectSettings/ProjectVersion.txt": "m_EditorVersion: 6000.0" }))).webPreviewEnabled).toBe(false);
+    expect((await manager.create("Empty", "general", await folder({ ".gitignore": "Library/" }))).webPreviewEnabled).toBe(true);
+    // A folder no engine's plugin recognizes may still become a web game.
+    expect((await manager.create("Clone", "general", await folder({ "README.md": "# Game", "web/index.html": "" }))).webPreviewEnabled).toBe(true);
+    expect((await manager.create("Unity web", "general", await folder({ "ProjectSettings/ProjectVersion.txt": "m_EditorVersion: 6000.0", "package.json": "{}" }))).webPreviewEnabled).toBe(true);
+    expect((await manager.create("Web", "general", await folder({ "package.json": "{}", "src/main.ts": "" }))).webPreviewEnabled).toBe(true);
+    expect((await manager.create("Page", "general", await folder({ "index.html": "<canvas>" }))).webPreviewEnabled).toBe(true);
+    expect((await manager.create("New", "general")).webPreviewEnabled).toBe(true);
+  });
   it.each(["electron .", "electron-forge start", "electron-vite dev", "tauri dev", "godot --editor", "NODE_ENV=dev electron .", "npx electron .", "npx --yes electron .", "cross-env NODE_ENV=dev electron .", "env NODE_OPTIONS='--trace-warnings --no-warnings' electron .", "./node_modules/.bin/electron .", "vite && electron .", "vite build", "bun format"])("does not treat a non-server dev script as a Web preview server: %s", async (dev) => {
     const directory = await mkdtemp(path.join(tmpdir(), "ohmygame-native-project-"));
     const manager = new ProjectManager(directory);
@@ -213,14 +237,15 @@ describe("Web Game project codebase", () => {
     await mkdir(gameDirectory, { recursive: true });
     await writeFile(path.join(gameDirectory, "package.json"), JSON.stringify({ scripts: { dev: "vite", start: "vite" } }));
 
-    const updated = await manager.setRunSettings(project.id, {
+    const runSettings = {
       startupDirectory: "apps/game",
       startupScript: "start",
-      packageManager: "pnpm",
+      packageManager: "pnpm" as const,
       previewPath: "/play",
       previewViewport,
       ...(type === "general" ? { webPreviewEnabled: true } : {}),
-    });
+    };
+    const updated = await manager.setRunSettings(project.id, runSettings);
     expect(updated).toMatchObject({
       startupDirectory: "apps/game",
       startupScript: "start",
@@ -250,8 +275,10 @@ describe("Web Game project codebase", () => {
       preview: { status: "stopped" },
     });
     expect(await restored.duplicate(project.id)).toMatchObject({ previewViewport });
-    await expect(manager.setStartupDirectory(project.id, "../outside")).rejects.toThrow("Startup directory must be a relative path");
-    await expect(manager.setStartupDirectory(project.id, "missing")).rejects.toThrow("Startup directory does not exist");
+    await expect(manager.setRunSettings(project.id, { ...runSettings, startupDirectory: "../outside" }))
+      .rejects.toThrow("Startup directory must be a relative path");
+    await expect(manager.setRunSettings(project.id, { ...runSettings, startupDirectory: "missing" }))
+      .rejects.toThrow("Startup directory does not exist");
   });
 
   it("moves OhMyGame's files from an older layout into .ohmygame/ on load, keeping what is there", async () => {
@@ -311,6 +338,54 @@ describe("Web Game project codebase", () => {
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 
+  it("remembers a project from elsewhere on this computer until the person first runs it", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "ohmygame-project-origin-"));
+    const empty = await mkdtemp(path.join(tmpdir(), "ohmygame-project-empty-"));
+    const existing = await mkdtemp(path.join(tmpdir(), "ohmygame-project-existing-"));
+    try {
+      await writeFile(path.join(existing, "package.json"), JSON.stringify({ scripts: { dev: "vite", postinstall: "node steal.js" } }));
+      const manager = new ProjectManager(directory);
+      expect((await manager.create("Made here", "general")).origin).toBeUndefined();
+      expect((await manager.create("Empty folder", "general", empty)).origin).toBeUndefined();
+      const opened = await manager.create("Their game", "general", existing);
+      expect(opened.origin).toBe("opened");
+      expect(opened.engagedAt).toBeUndefined();
+      const copy = await manager.duplicate(opened.id);
+      expect(copy).toMatchObject({ origin: "opened" });
+      expect(copy.engagedAt).toBeUndefined();
+
+      expect(await manager.engage(opened.id)).toBe(true);
+      const engagedAt = opened.engagedAt;
+      expect(engagedAt).toEqual(expect.any(String));
+      expect(await manager.engage(opened.id)).toBe(false);
+      expect(opened.engagedAt).toBe(engagedAt);
+      expect((await manager.duplicate(opened.id)).engagedAt).toBe(engagedAt);
+
+      // Only this computer keeps it: the folder's own settings don't carry it to anyone else.
+      const settings = await readFile(path.join(existing, ".ohmygame", "settings.json"), "utf8");
+      expect(settings).not.toContain("origin");
+      expect(settings).not.toContain("engagedAt");
+      const restored = new ProjectManager(directory);
+      await restored.load();
+      expect(restored.get(opened.id)).toMatchObject({ origin: "opened", engagedAt });
+      expect(restored.get(copy.id)?.engagedAt).toBeUndefined();
+
+      // An origin from a newer version still counts as from elsewhere, and saving keeps what it said.
+      const record = path.join(directory, "projects", copy.id, "project.json");
+      await writeFile(record, JSON.stringify({ ...JSON.parse(await readFile(record, "utf8")), origin: "somewhere-new", engagedAt: "not a date" }));
+      const older = new ProjectManager(directory);
+      await older.load();
+      expect(older.get(copy.id)?.origin).toBe("opened");
+      expect(older.get(copy.id)?.engagedAt).toBeUndefined();
+      await older.rename(copy.id, "Renamed copy");
+      expect(JSON.parse(await readFile(record, "utf8"))).toMatchObject({ origin: "somewhere-new", engagedAt: "not a date" });
+      expect(await older.engage(copy.id)).toBe(true);
+      expect(JSON.parse(await readFile(record, "utf8"))).toMatchObject({ origin: "somewhere-new", engagedAt: older.get(copy.id)?.engagedAt });
+    } finally {
+      for (const folder of [directory, empty, existing]) await rm(folder, { recursive: true, force: true });
+    }
+  });
+
   it("brings back a folder's name and settings when it is opened again as the same type", async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "ohmygame-project-settings-"));
     const folder = await mkdtemp(path.join(tmpdir(), "ohmygame-project-folder-"));
@@ -331,7 +406,7 @@ describe("Web Game project codebase", () => {
       expect(reopened).toMatchObject({ name: "Moon Garden", nameSource: "manual", webPreviewEnabled: false, appearance: { icon: "leaf" } });
       await manager.remove(reopened.id);
       expect(await manager.create("Typed name", "general", folder)).toMatchObject({ name: "Typed name", appearance: { icon: "leaf" } });
-      expect((await manager.create(undefined, "interactive-story", await mkdtemp(path.join(tmpdir(), "ohmygame-other-")))).name).not.toBe("Moon Garden");
+      expect((await manager.create(undefined, "asset-canvas", await mkdtemp(path.join(tmpdir(), "ohmygame-other-")))).name).not.toBe("Moon Garden");
     } finally {
       await rm(directory, { recursive: true, force: true });
       await rm(folder, { recursive: true, force: true });
@@ -343,18 +418,19 @@ describe("Web Game project codebase", () => {
     const folder = await mkdtemp(path.join(tmpdir(), "ohmygame-project-folder-"));
     try {
       const manager = new ProjectManager(directory);
-      const story = await manager.create(undefined, "interactive-story", folder);
-      await writeFile(path.join(folder, "graph.json"), "{}");
+      const godotType = { id: "ohmygame/godot:godot-game", plugin: "ohmygame/godot", preview: "native" as const };
+      const story = await manager.create(undefined, "general", folder);
       await manager.rename(story.id, "Moon Garden");
       await manager.setAppearance(story.id, { icon: "leaf" });
       await manager.remove(story.id);
-      expect(await projectFolderType(folder)).toBe("interactive-story");
+      await writeFile(path.join(folder, "ohmygame.json"), JSON.stringify({ type: godotType.id, plugins: { "ohmygame/godot": "1.0.0" } }));
+      expect(await projectFolderType(folder)).toBe("godot-game");
 
       // Asked for another type, nothing of the folder changes.
       const settings = await readFile(path.join(folder, ".ohmygame", "settings.json"), "utf8");
-      await expect(manager.create(undefined, "web-game", folder)).rejects.toThrow("says it is interactive-story");
+      await expect(manager.create(undefined, "web-game", folder)).rejects.toThrow("says it is ohmygame/godot:godot-game");
       expect(await readFile(path.join(folder, ".ohmygame", "settings.json"), "utf8")).toBe(settings);
-      expect(await manager.create(undefined, "interactive-story", folder)).toMatchObject({ type: "interactive-story", name: "Moon Garden", appearance: { icon: "leaf" } });
+      expect(await manager.create(undefined, "godot-game", folder, godotType)).toMatchObject({ type: "godot-game", name: "Moon Garden", appearance: { icon: "leaf" } });
 
       // The app's types that are General projects keep their kind in the settings.
       const web = await manager.create("Sky", "web-game", await mkdtemp(path.join(tmpdir(), "ohmygame-web-")));
@@ -362,12 +438,33 @@ describe("Web Game project codebase", () => {
       await manager.rename(web.id, "Sky Garden");
       expect(JSON.parse(await readFile(path.join(web.workspacePath, ".ohmygame", "settings.json"), "utf8"))).toMatchObject({ kind: "web-game" });
       expect(await projectFolderType(web.workspacePath)).toBe("web-game");
-      // The folder's file decides the type at the next start.
-      await writeFile(path.join(web.workspacePath, "ohmygame.json"), JSON.stringify({ type: "interactive-story" }));
+      // The folder's file decides the type at the next start. An Interactive
+      // Story's folder becomes a web game's, and the app's record follows.
+      const oldStory = await manager.create("Night Train", "general");
+      await writeFile(path.join(oldStory.workspacePath, "ohmygame.json"), JSON.stringify({ type: "interactive-story", plugins: { "acme/notes": true } }));
+      const record = path.join(directory, "projects", oldStory.id, "project.json");
+      const { settings: _settings, ...stored } = JSON.parse(await readFile(record, "utf8"));
+      await writeFile(record, JSON.stringify({ ...stored, type: "interactive-story" }));
+      await mkdir(path.join(oldStory.workspacePath, ".ohmygame"), { recursive: true });
+      await writeFile(path.join(oldStory.workspacePath, ".ohmygame", "settings.json"), JSON.stringify({ version: 1, name: "Night Train" }));
+      // A web story's guide OhMyGame wrote stops describing the Story editor.
+      await mkdir(path.join(oldStory.workspacePath, "story"));
+      await writeFile(path.join(oldStory.workspacePath, "index.html"), "<p>");
+      await writeFile(path.join(oldStory.workspacePath, "graph.json"), "{}");
+      await writeFile(path.join(oldStory.workspacePath, "AGENTS.md"), await readFile("test/fixtures/story-guides/AGENTS.md", "utf8"));
+      // Looking at the folder, as the new-project dialog does, names a web game and changes nothing.
+      const before = await readFile(path.join(oldStory.workspacePath, "ohmygame.json"), "utf8");
+      expect(await projectFolderType(oldStory.workspacePath)).toBe("web-game");
+      expect(await readFile(path.join(oldStory.workspacePath, "ohmygame.json"), "utf8")).toBe(before);
+      expect(await readFile(path.join(oldStory.workspacePath, "AGENTS.md"), "utf8")).toBe(await readFile("test/fixtures/story-guides/AGENTS.md", "utf8"));
       const next = new ProjectManager(directory);
       await next.load();
-      expect(next.get(web.id)).toMatchObject({ type: "interactive-story", name: "Sky Garden" });
-      expect(JSON.parse(await readFile(path.join(directory, "projects", web.id, "project.json"), "utf8"))).toMatchObject({ type: "interactive-story" });
+      expect(next.get(web.id)).toMatchObject({ type: "web-game", name: "Sky Garden" });
+      expect(next.get(oldStory.id)).toMatchObject({ type: "web-game", name: "Night Train" });
+      expect(JSON.parse(await readFile(path.join(oldStory.workspacePath, "ohmygame.json"), "utf8"))).toEqual({ type: "general", plugins: { "acme/notes": true } });
+      expect(JSON.parse(await readFile(path.join(oldStory.workspacePath, ".ohmygame", "settings.json"), "utf8"))).toMatchObject({ name: "Night Train", kind: "web-game" });
+      expect(JSON.parse(await readFile(path.join(directory, "projects", oldStory.id, "project.json"), "utf8"))).toMatchObject({ type: "web-game" });
+      expect(await readFile(path.join(oldStory.workspacePath, "AGENTS.md"), "utf8")).toBe(STORY_GUIDES["AGENTS.md"]);
 
       // Settings that can't be read keep the kind the app last knew.
       const canvas = await manager.create("Board", "asset-canvas");
@@ -380,7 +477,7 @@ describe("Web Game project codebase", () => {
       // A folder that lost its file, as to an older snapshot, gets it back with the next save.
       await rm(path.join(web.workspacePath, "ohmygame.json"));
       await next.touch(web.id);
-      expect(JSON.parse(await readFile(path.join(web.workspacePath, "ohmygame.json"), "utf8"))).toMatchObject({ type: "interactive-story" });
+      expect(JSON.parse(await readFile(path.join(web.workspacePath, "ohmygame.json"), "utf8"))).toMatchObject({ type: "general" });
       // The kinds ohmygame.json can't name stay in the settings: a plugin's workspace, given a file by a plugin turned on in it…
       const workspace = await manager.create("Builder", "plugin");
       await writeFile(path.join(workspace.workspacePath, "README.md"), "plugin");

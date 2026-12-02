@@ -30,7 +30,9 @@ import {
   type DriverContext,
 } from "./driver-context.js";
 import { skillInstruction, stageSkills, stagedSkillsRoot } from "./skills.js";
+import { skillMentionRanges } from "../../shared/skill-mentions.js";
 import { NativeSessionExpiredError } from "./native-session.js";
+import { canonicalPath, inside } from "./paths.js";
 import { cliProbeError, runtimeStartupError } from "./compatibility.js";
 
 const CONTROL_TIMEOUT_MS = 30_000;
@@ -151,6 +153,10 @@ export class ClaudeCodeDriver implements NativeDriver {
     return outcome;
   }
 
+  async warm(): Promise<void> {
+    await this.#start(false);
+  }
+
   async interrupt(): Promise<void> {
     if (!this.#process?.running || !this.#turn) return;
     await this.#control({ subtype: "interrupt" }).catch(() => {});
@@ -253,17 +259,32 @@ export class ClaudeCodeDriver implements NativeDriver {
       }),
       "--model",
       context.model,
-      "--append-system-prompt",
-      context.instructions,
+      ...(context.sealed
+        ? [
+            // Only the bridge's tools: none of Claude Code's own, and none of
+            // the person's MCP servers, settings, hooks, memory or commands.
+            "--system-prompt",
+            context.instructions,
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--setting-sources",
+            "",
+            "--disable-slash-commands",
+            ...(context.sealed.ephemeral ? ["--no-session-persistence"] : []),
+          ]
+        : ["--append-system-prompt", context.instructions]),
     ];
     if (context.reasoningLevel) args.push("--effort", context.reasoningLevel);
-    // Planning leaves bypassPermissions for default mode, and Claude Code
+    // Headless Claude Code leaves fast mode off unless a client opts in.
+    if (context.fastMode) args.push("--settings", JSON.stringify({ fastMode: true }));
+    // Planning leaves bypassPermissions for plan mode, and Claude Code
     // returns to it afterwards only when the session may use it.
     if (this.#mode(false) === "bypassPermissions")
       args.push("--allow-dangerously-skip-permissions");
     // Avoid recursively reconnecting to OhMyGame through the person's own MCP config.
     args.push("--disallowedTools", `mcp__${EXTERNAL_MCP_SERVER_NAME}`);
-    if (context.skillDirectories.length) {
+    if (!context.sealed && context.skillDirectories.length) {
       // Skills reach Claude Code as a plugin of this session's own.
       const skills = stagedSkillsRoot(
         "claude-code-cli",
@@ -298,14 +319,16 @@ export class ClaudeCodeDriver implements NativeDriver {
   }
 
   /**
-   * Work runs in the Claude Code mode the person chose. Planning runs in
-   * default mode, not Claude's plan mode: that mode steers Claude to write a
-   * plan file and call ExitPlanMode, while OhMyGame takes the plan through
-   * update_plan. The hook refuses edits, and whatever Claude Code would ask
-   * about is refused without asking.
+   * Work runs in the Claude Code mode the person chose, planning in Claude
+   * Code's own plan mode. There Claude writes its plan file and proposes the
+   * plan with ExitPlanMode, which the conversation shows; the hook still
+   * refuses edits to the project, and whatever Claude Code would ask about is
+   * refused without asking.
    */
   #mode(readOnly: boolean): ClaudePermissionMode {
-    if (readOnly) return "default";
+    // A sealed turn has only OhMyGame's tools, which need no permission.
+    if (this.context.sealed) return "default";
+    if (readOnly) return "plan";
     const chosen = this.context.permissionMode;
     return isAgentPermissionMode("claude-code-cli", chosen)
       ? (chosen as ClaudePermissionMode)
@@ -405,15 +428,28 @@ export class ClaudeCodeDriver implements NativeDriver {
             );
           }
         }
+        if (message.subtype === "api_retry" && turn) {
+          turn.sink.retryStart?.({
+            attempt: number(message.attempt) || undefined,
+            maxAttempts: number(message.max_retries) || undefined,
+            delayMs: number(message.retry_delay_ms),
+            errorMessage: typeof message.error === "string" ? message.error : "Claude Code API request failed",
+          });
+        }
         return;
       }
       case "stream_event":
-        if (turn && message.parent_tool_use_id == null)
-          this.#streamEvent(turn, record(message.event) ?? {});
+        if (turn && message.parent_tool_use_id == null) {
+          const event = record(message.event) ?? {};
+          if (event.type === "message_start") turn.sink.retryRecovered?.();
+          this.#streamEvent(turn, event);
+        }
         return;
       case "assistant":
-        if (turn && message.parent_tool_use_id == null)
+        if (turn && message.parent_tool_use_id == null) {
+          if (!message.error && !message.aborted) turn.sink.retryRecovered?.();
           this.#assistant(turn, record(message.message) ?? {});
+        }
         return;
       case "user":
         if (turn && message.parent_tool_use_id == null)
@@ -492,7 +528,11 @@ export class ClaudeCodeDriver implements NativeDriver {
         !turn.streamed.has(key)
       )
         turn.sink.thinkingDone(key, block.thinking);
-      else if (
+      else if (block.type === "tool_use" && typeof block.id === "string" && block.name === "ExitPlanMode") {
+        // The plan Claude proposes in plan mode, shown as the turn's plan.
+        const plan = record(block.input)?.plan;
+        if (typeof plan === "string" && plan.trim()) turn.sink.proposedPlan(block.id, plan);
+      } else if (
         block.type === "tool_use" &&
         typeof block.id === "string" &&
         !HIDDEN_TOOLS.has(String(block.name))
@@ -610,8 +650,8 @@ export class ClaudeCodeDriver implements NativeDriver {
     try {
       response = await this.#control_response(request, requestId);
     } catch (cause) {
-      if (child?.running && this.#process === child)
-        child.write({
+      if (this.#process === child)
+        child?.answer({
           type: "control_response",
           response: {
             subtype: "error",
@@ -621,8 +661,8 @@ export class ClaudeCodeDriver implements NativeDriver {
         });
       return;
     }
-    if (child?.running && this.#process === child)
-      child.write({
+    if (this.#process === child)
+      child?.answer({
         type: "control_response",
         response: { subtype: "success", request_id: requestId, response },
       });
@@ -645,7 +685,9 @@ export class ClaudeCodeDriver implements NativeDriver {
       const refusal =
         !turn || turn.signal.aborted
           ? "No turn is running"
-          : refusedTool(tool, turn.readOnly);
+          : this.context.sealed && !tool.startsWith(`mcp__${BRIDGE_SERVER_NAME}__`)
+            ? SEALED_DENIAL
+            : refusedTool(tool, record(input.tool_input), turn.readOnly, this.context.workspacePath);
       if (refusal)
         return {
           hookSpecificOutput: {
@@ -682,8 +724,9 @@ export class ClaudeCodeDriver implements NativeDriver {
       // OhMyGame's own tools need no permission; the daemon runs them.
       if (mcp?.name === BRIDGE_SERVER_NAME)
         return { behavior: "allow", updatedInput: input };
+      if (this.context.sealed) return { behavior: "deny", message: SEALED_DENIAL };
       const toolName = String(request.tool_name ?? "tool");
-      const refusal = refusedTool(toolName, turn.readOnly);
+      const refusal = refusedTool(toolName, input, turn.readOnly, this.context.workspacePath);
       if (refusal) return { behavior: "deny", message: refusal };
       if (toolName === "AskUserQuestion") {
         const questions = nativeQuestions(input.questions, "claude");
@@ -776,18 +819,21 @@ export class ClaudeCodeDriver implements NativeDriver {
 const HIDDEN_TOOLS = new Set(["ToolSearch"]);
 
 const PRE_TOOL_HOOK = "ohmygame-pre-tool";
+/** What a sealed turn answers a tool of Claude Code's own, should one still be offered. */
+const SEALED_DENIAL = "Only the tools OhMyGame provides are available here.";
 
+/** A mode the person may choose, or plan mode, which planning turns use. */
 type ClaudePermissionMode =
-  (typeof AGENT_PERMISSION_MODES)["claude-code-cli"][number];
+  | (typeof AGENT_PERMISSION_MODES)["claude-code-cli"][number]
+  | "plan";
 
 /**
  * Marks the generation tools in a tool listing as ones Claude Code may run at
  * once. It runs an MCP tool beside others only when the tool says it is
  * read-only, and otherwise one at a time: eight sounds wait behind three
  * animations that take minutes each. These tools are not read-only; the hint
- * is the only switch there is. Claude Code's own plan mode also lets a
- * read-only tool through, which OhMyGame never uses: planning runs in default
- * mode, where the bridge refuses these tools itself.
+ * is the only switch there is. Claude Code's plan mode then lets them
+ * through too, but a planning turn's bridge refuses them itself.
  */
 function mayRunTogether(
   answer: Record<string, unknown> | undefined,
@@ -807,7 +853,7 @@ function mayRunTogether(
   };
 }
 
-/** Claude Code's file-changing tools, which a planning turn refuses whatever the person's rules allow. */
+/** Claude Code's file-changing tools, which a planning turn refuses in the project whatever the person's rules allow. */
 const CLAUDE_CHANGE_TOOLS = new Set([
   "Edit",
   "MultiEdit",
@@ -815,7 +861,6 @@ const CLAUDE_CHANGE_TOOLS = new Set([
   "NotebookEdit",
 ]);
 
-/** Why OhMyGame refuses a tool before Claude Code's permission rules decide, if it does. */
 /** Whether a stopped turn's result is the stop itself, or a clean finish that raced it. */
 function endedByStop(result: Record<string, unknown>): boolean {
   return (
@@ -825,22 +870,47 @@ function endedByStop(result: Record<string, unknown>): boolean {
   );
 }
 
-function refusedTool(tool: string, readOnly: boolean): string | undefined {
+/**
+ * Why OhMyGame refuses a tool before Claude Code's permission rules decide, if
+ * it does. ExitPlanMode would switch Claude Code to working; the conversation
+ * has already shown its plan, and the person carries it out in a later turn.
+ * Planning may write Claude's own plan file, never the project.
+ */
+function refusedTool(tool: string, input: Record<string, unknown> | undefined, readOnly: boolean, workspace: string): string | undefined {
   if (tool === "ExitPlanMode")
-    return "OhMyGame reviews plans itself: record the plan with update_plan and end your reply.";
-  if (readOnly && CLAUDE_CHANGE_TOOLS.has(tool)) return PLANNING_DENIAL;
-  return undefined;
+    return "The user can see your proposed plan. Stop here and wait for their feedback or implementation request in a later turn.";
+  if (!readOnly || !CLAUDE_CHANGE_TOOLS.has(tool)) return undefined;
+  const target = input?.file_path ?? input?.notebook_path;
+  return typeof target !== "string" || inside(canonicalPath(path.resolve(workspace, target)), canonicalPath(workspace)) ? PLANNING_DENIAL : undefined;
 }
 
-/** A staged Skill is asked for by its name in the session's plugin, any other Skill by its own name. */
+/**
+ * A staged Skill is asked for by its name in the session's plugin, any other
+ * Skill by its own name. Claude Code starts a project Skill itself, as the
+ * person would type it, only from a `/name` that opens the message's last
+ * block, and only one; so the last one named goes there with the text after
+ * it, and any other is asked for by its file, which works for one only the
+ * person may start too.
+ */
 function userMessage(input: NativeTurnInput, staged: ReadonlySet<string>): Record<string, unknown> {
   const skills = (input.skills ?? []).map((name) => staged.has(name) ? `${SESSION_PLUGIN}:${name}` : name);
+  const project = input.projectSkills ?? [];
+  const command = skillMentionRanges(input.text, project.map((skill) => skill.name)).at(-1);
+  const files = project.filter((skill) => skill.name !== command?.name).map((skill) => skill.file);
+  const asked = [
+    ...(skills.length ? [skillInstruction(skills)] : []),
+    ...(files.length ? [`Read and follow these Skill files: ${files.join(", ")}.`] : []),
+  ].join("\n");
+  const text = command ? input.text.slice(0, command.start).trimEnd() : input.text;
+  const leading = asked && text ? `${asked}\n\n${text}` : asked || text;
+  // A mention may end at punctuation, but the native command needs a space before its arguments.
+  const args = command ? input.text.slice(command.end).replace(/^[.,!?;:)\]}]+/, "").trim() : "";
   return {
     type: "user",
     message: {
       role: "user",
       content: [
-        { type: "text", text: skills.length ? `${skillInstruction(skills)}\n\n${input.text}` : input.text },
+        ...(leading || !command ? [{ type: "text", text: leading }] : []),
         ...input.images.map((image) => ({
           type: "image",
           source: {
@@ -849,6 +919,7 @@ function userMessage(input: NativeTurnInput, staged: ReadonlySet<string>): Recor
             data: image.data,
           },
         })),
+        ...(command ? [{ type: "text", text: `/${command.name}${args ? ` ${args}` : ""}` }] : []),
       ],
     },
     parent_tool_use_id: null,

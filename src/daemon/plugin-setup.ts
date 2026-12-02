@@ -20,7 +20,7 @@ import {
   NEW_PLUGIN_TITLE,
   type PluginSetupSummary,
   type PluginDraft,
-  type DraftCapture,
+  type PanelCapture,
   type PluginDraftRun,
   type PluginIconUpdate,
   type PluginSetupMode,
@@ -30,8 +30,7 @@ import type { McpServerDefinition, PluginMcpResult } from "../shared/plugins.js"
 import { sessionDirectory } from "./conversations.js";
 import type { PluginMcpHost } from "./plugin-mcp-host.js";
 import { entryPanels, type DraftRunTarget, type PluginServices, type ProjectPanel } from "./plugin-services.js";
-import { panelPluginId, panelPluginPrompt, writePanelPlugin } from "./panel-to-plugin.js";
-import type { ProjectPanelManifest } from "../shared/project-panels.js";
+import { personalPluginId, projectPluginPrompt, writeProjectPluginCopy } from "./project-plugin-to-plugin.js";
 import { draftRunKey, draftUpdate, inspectPluginDraft, inspectPluginFiles, pluginDraftPath, readPluginDraftFile } from "./plugin-draft.js";
 import { isPluginIcon, PLUGIN_MANIFEST_PATH } from "../shared/plugins.js";
 import { PERSONAL_PUBLISHER } from "../shared/plugin-manifest.js";
@@ -63,6 +62,8 @@ export interface DraftRuntime {
   entry: PluginIndexEntry;
   /** The folder its pages and code take as the project's. */
   playground: string;
+  /** The person allowed its code to run here, as it asks now. */
+  runAllowed: boolean;
 }
 
 /** How long a capture request waits for the open workspace to answer. */
@@ -93,8 +94,9 @@ export class PluginSetupManager {
   #hostDigests = new Map<string, string>();
   /** The file hashes of the installed package last compared with a draft; see `#installedHashes`. */
   #hashes = new Map<string, Promise<Map<string, string>>>();
+  #changed: ((projectId: string) => void) | undefined;
   /** Captures of a draft's panel the agent waits for, by request; see `capture`. */
-  #captures = new Map<string, { setupId: string; resolve: (image: DraftCapture) => void; reject: (error: Error) => void }>();
+  #captures = new Map<string, { setupId: string; resolve: (image: PanelCapture) => void; reject: (error: Error) => void }>();
   #publishCapture: ((projectId: string, data: RuntimeEventData["plugin.draft.capture"]) => void) | undefined;
   /** Each workspace's latest run, which the next one waits for. */
   #runs = new Map<string, Promise<unknown>>();
@@ -145,25 +147,26 @@ export class PluginSetupManager {
     return this.read(id);
   }
   /**
-   * A new workspace whose draft is a project's own panel made into a plugin
-   * (`writePanelPlugin`), checked as the agent would check it. `prompt` is
-   * what the person sends its agent to finish it.
+   * A new workspace whose draft is a plugin a project made for itself
+   * (`project/<name>`) under a `personal/` id (`writeProjectPluginCopy`),
+   * checked as the agent would check it. `prompt` is what the person sends
+   * its agent to finish it.
    */
-  async createFromPanel(panelFolder: string, name: string, panel: ProjectPanelManifest): Promise<{ summary: PluginSetupSummary; prompt: string }> {
+  async createFromProjectPlugin(entry: Pick<PluginIndexEntry, "id" | "root">): Promise<{ summary: PluginSetupSummary; prompt: string }> {
     await this.services.ready();
     // Free means no plugin is installed with it, and no other workspace's draft would install one.
     const drafted = new Set((await Promise.all((await this.#all()).map(state => this.#draftId(state)))).filter(Boolean));
-    const id = panelPluginId(name, taken => this.services.index.versions(taken).length > 0 || drafted.has(taken));
+    const id = personalPluginId(entry.id.slice(entry.id.indexOf("/") + 1), taken => this.services.index.versions(taken).length > 0 || drafted.has(taken));
     const folder = id.slice(id.indexOf("/") + 1);
     const created = await this.create();
     try {
-      await writePanelPlugin(path.join(this.#workspace(created.id), folder), panelFolder, id, name, panel);
+      await writeProjectPluginCopy(path.join(this.#workspace(created.id), folder), entry.root, id);
       await this.prepare(created.id, folder);
     } catch (cause) {
       await this.remove(created.id).catch(() => {});
       throw cause;
     }
-    return { summary: await this.read(created.id), prompt: panelPluginPrompt(folder, panel) };
+    return { summary: await this.read(created.id), prompt: projectPluginPrompt(folder, entry.id) };
   }
   async read(id: string): Promise<PluginSetupSummary> {
     return this.#summary(await this.#loadState(id));
@@ -244,7 +247,9 @@ export class PluginSetupManager {
   async remove(id: string): Promise<void> {
     const state = await this.#loadState(id);
     this.#hold(state, "Wait for the builder to finish before deleting its workspace");
+    let releaseEditors: (() => void) | undefined;
     try {
+      releaseEditors = await this.services.hosts.editors.guardRemoval(this.#directory(id));
       await this.#writes.get(id);
       // Its draft's host may be writing in the workspace's folder; it stops before the folder goes.
       await this.services.native.stopScope(draftScope(id)).catch(() => {});
@@ -259,7 +264,10 @@ export class PluginSetupManager {
       this.services.logs.forget(draftPlugin(id));
       this.#hostDigests.delete(id);
       await rm(removed, { recursive: true, force: true });
-    } finally { state.busy = false; }
+    } finally {
+      releaseEditors?.();
+      state.busy = false;
+    }
   }
   /** Keeps others off the workspace, and waits for its agent to finish. */
   #hold(state: SetupRuntimeState, busy: string): void {
@@ -415,12 +423,11 @@ export class PluginSetupManager {
     if (!draft.plugin || draft.errors.length || !state.draftPath || !draft.revision) throw new Error("Prepare a valid draft before testing");
     if (revision !== undefined && draft.revision !== revision) throw new Error("The draft changed. Refresh the preview before testing");
     const root = await pluginDraftPath(this.#workspace(state.id), state.draftPath);
-    const { definition, secrets } = await this.services.draftMcpServer(root, server, {
-      withSaved: draft.plugin.id === state.pluginId && draft.revision === state.installedRevision,
-    });
+    const withSaved = draft.plugin.id === state.pluginId && draft.revision === state.installedRevision;
+    const { definition, problem, secrets } = await this.services.draftMcpServer(root, server, { withSaved });
     const result: PluginMcpResult = definition
       ? await this.#probe(`draft:${state.id}:${server}`, `draft-${state.id}-${server}`, definition, secrets)
-      : { status: "failed", toolCount: 0, message: "Install this draft and fill in its settings, then test this server" };
+      : { status: "failed", toolCount: 0, message: withSaved ? problem ?? "This server can't start" : `${problem ? `${problem}. ` : ""}Install this draft and fill in its settings, then test this server` };
     state.checks = { ...state.checks, [server]: { revision: draft.revision, result } };
     return result;
   }
@@ -530,7 +537,10 @@ export class PluginSetupManager {
       const found = await lstat(playground);
       if (found.isSymbolicLink() || !found.isDirectory()) return undefined;
     }
-    return { setupId: state.id, plugin: draftPlugin(state.id), entry: result.entry, playground: path.join(workspace, DRAFT_PLAYGROUND) };
+    return {
+      setupId: state.id, plugin: draftPlugin(state.id), entry: result.entry, playground: path.join(workspace, DRAFT_PLAYGROUND),
+      runAllowed: Boolean(result.entry.manifest.entrypoints?.native) && state.runAllowed === draftRunKey(result.entry.manifest),
+    };
   }
   /** Lets the draft's native code run in its workspace, as it asks now; `key` is the one the person was shown. */
   async allowRun(id: string, key: string): Promise<PluginDraft> {
@@ -540,7 +550,22 @@ export class PluginSetupManager {
     if (draftRunKey(runtime.entry.manifest) !== key) throw new Error("The draft asks for something else now. Review it again");
     state.runAllowed = key;
     await this.#save(state);
+    this.#runtimes.delete(id);
+    // Its open pages load again, so one that was refused can run its code now.
+    this.#changed?.(state.projectId);
     return this.draft(id);
+  }
+  /**
+   * One of the draft's commands, as its page runs it in the preview: whether
+   * it runs the draft's code, and whether it may change the playground's files.
+   * Undefined when the draft has no such command.
+   */
+  async draftCommand(id: string, command: string): Promise<{ code: boolean; changesFiles: boolean } | undefined> {
+    const runtime = await this.draftRuntimeOf(id);
+    const found = runtime?.entry.manifest.contributes?.commands?.find(item => item.id === command);
+    if (!found) return undefined;
+    const { run } = found;
+    return { code: "native" in run || "tool" in run, changesFiles: !("native" in run && run.changesFiles === false) };
   }
   /** Why the draft's code can't run now, or undefined when it can; checked before anything is recorded. */
   async runRefusal(id: string): Promise<string | undefined> {
@@ -549,7 +574,7 @@ export class PluginSetupManager {
     if (!runtime) return "Prepare a valid draft first";
     if (!runtime.entry.manifest.entrypoints?.native) return "The draft has no native code to run";
     if (state.runAllowed !== draftRunKey(runtime.entry.manifest))
-      return "The person hasn't allowed this draft's code to run, as it asks now. They can allow it in the Overview's checks";
+      return "The person hasn't allowed this draft's code to run, as it asks now. They can allow it under Try its code in the Overview";
     return undefined;
   }
   /**
@@ -589,6 +614,10 @@ export class PluginSetupManager {
       return { ok: false, error: cause instanceof Error ? cause.message : String(cause), log: log() };
     }
   }
+  /** Tells a workspace's open pages that what its draft may do changed: as an event of its project. */
+  serveChanges(changed: (projectId: string) => void): void {
+    this.#changed = changed;
+  }
   /** How a capture request reaches the workspace's open page: as an event of its project. */
   serveCaptures(publish: (projectId: string, data: RuntimeEventData["plugin.draft.capture"]) => void): void {
     this.#publishCapture = publish;
@@ -599,7 +628,7 @@ export class PluginSetupManager {
    * it and answers with `answerCapture`. Refused when nobody answers in time,
    * as when the workspace isn't open in the desktop app.
    */
-  async capture(id: string, panel: string | undefined, signal?: AbortSignal): Promise<DraftCapture> {
+  async capture(id: string, panel: string | undefined, signal?: AbortSignal): Promise<PanelCapture> {
     const state = await this.#loadState(id);
     const runtime = await this.#draftRuntime(state, true);
     const panels = runtime?.entry.manifest.contributes?.panels ?? [];
@@ -607,7 +636,7 @@ export class PluginSetupManager {
     if (panel !== undefined && !panels.some(item => item.id === panel)) throw new Error(`The draft has no panel ${panel}. Its panels: ${panels.map(item => item.id).join(", ")}`);
     if (!this.#publishCapture) throw new Error("Panels can only be seen in the desktop app");
     const request = randomUUID();
-    return new Promise<DraftCapture>((resolve, reject) => {
+    return new Promise<PanelCapture>((resolve, reject) => {
       const done = () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); this.#captures.delete(request); };
       const timer = setTimeout(() => { done(); reject(new Error("Nobody answered: the preview can only be seen while this workspace is open in the desktop app. Ask the person to open it, or to look at the preview themselves")); }, DRAFT_CAPTURE_TIMEOUT_MS);
       const abort = () => { done(); reject(new Error("Cancelled")); };
@@ -626,7 +655,7 @@ export class PluginSetupManager {
     });
   }
   /** The open workspace's answer to a capture request: the image, or why it couldn't take one. */
-  answerCapture(id: string, request: string, answer: { image?: DraftCapture; error?: string }): boolean {
+  answerCapture(id: string, request: string, answer: { image?: PanelCapture; error?: string }): boolean {
     const waiting = this.#captures.get(request);
     if (!waiting || waiting.setupId !== id) return false;
     if (answer.image) waiting.resolve(answer.image);
@@ -773,6 +802,15 @@ function within(inner: string, outer: string): boolean {
 
 /** The agent reads the newest of a log, which is what explains what just happened. */
 const LOG_ENTRIES_FOR_AGENT = 50;
+
+/** A `PanelCapture` as a window sends it. */
+export const PANEL_CAPTURE_SCHEMA = {
+  type: "object", additionalProperties: false, required: ["panel", "mediaType", "data", "width", "height", "theme"], properties: {
+    panel: { type: "string", minLength: 1, maxLength: 200 }, mediaType: { enum: ["image/webp", "image/png"] },
+    data: { type: "string", minLength: 1, maxLength: 11 * 1024 * 1024, pattern: "^[A-Za-z0-9+/]+={0,2}$" },
+    width: { type: "integer", minimum: 1, maximum: 10000 }, height: { type: "integer", minimum: 1, maximum: 10000 }, theme: { enum: ["light", "dark"] },
+  },
+} as const;
 function recentLog<T>(entries: readonly T[]): T[] {
   return entries.slice(-LOG_ENTRIES_FOR_AGENT);
 }
@@ -868,15 +906,11 @@ export function registerPluginSetupRoutes(
     try { return await manager.installDraft(request.params.id, request.body.revision); }
     catch (cause) { return reply.code(409).send({ error: String(cause) }); }
   });
-  app.post<{ Params: { id: string; request: string }; Body: { image?: DraftCapture; error?: string } }>("/plugins/setup-sessions/:id/captures/:request", {
+  app.post<{ Params: { id: string; request: string }; Body: { image?: PanelCapture; error?: string } }>("/plugins/setup-sessions/:id/captures/:request", {
     bodyLimit: 12 * 1024 * 1024,
     schema: { body: { type: "object", additionalProperties: false, minProperties: 1, maxProperties: 1, properties: {
       error: { type: "string", minLength: 1, maxLength: 1000 },
-      image: { type: "object", additionalProperties: false, required: ["panel", "mediaType", "data", "width", "height", "theme"], properties: {
-        panel: { type: "string", minLength: 1, maxLength: 200 }, mediaType: { enum: ["image/webp", "image/png"] },
-        data: { type: "string", minLength: 1, maxLength: 11 * 1024 * 1024, pattern: "^[A-Za-z0-9+/]+={0,2}$" },
-        width: { type: "integer", minimum: 1, maximum: 10000 }, height: { type: "integer", minimum: 1, maximum: 10000 }, theme: { enum: ["light", "dark"] },
-      } },
+      image: PANEL_CAPTURE_SCHEMA,
     } } },
   }, async (request, reply) => manager.answerCapture(request.params.id, request.params.request, request.body)
     ? reply.code(204).send()

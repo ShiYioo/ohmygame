@@ -13,6 +13,7 @@ import type { ProjectState } from "../shared/contracts.js";
 import type { RuntimeEventBus } from "../shared/events.js";
 import {
   buildsWebPreview,
+  projectEngaged,
   supportsWebPreview,
 } from "../shared/project-runtime.js";
 import {
@@ -37,8 +38,8 @@ import {
   previewScriptArguments,
 } from "./preview-launch.js";
 import { startStaticPreview } from "./preview-static.js";
-import { storyWebEditorBridge } from "./story-web-bundle.js";
 import { DEFAULT_PREVIEW_IDLE_MINUTES } from "../shared/preview-settings.js";
+import { isDesignCanvasFile } from "./canvas-files.js";
 
 /** Unused previews kept running at once: the project left last, so going back to it is instant. */
 const MAX_UNUSED_PREVIEWS = 1;
@@ -90,11 +91,6 @@ export class PreviewCancelledError extends Error {
 
 /** An automatic start found nothing to run yet, which is expected before the first files exist. */
 class PreviewNotReadyError extends ProjectWorkspaceError {}
-
-/** A web story plays its own page through the project preview, like a Web Game. */
-function previewable(project: ProjectState): boolean {
-  return supportsWebPreview(project) || project.type === "interactive-story";
-}
 
 /** The status command of a plugin-built preview; the watcher rebuilds it on changes. */
 const WEB_BUILD_COMMAND = "Build web version";
@@ -300,13 +296,15 @@ export class PreviewManager {
       this.#sessions.get(session.project.id) === session &&
       supportsWebPreview(session.project) &&
       session.project.previewAutoStart !== false &&
+      // A project from elsewhere runs only once the person starts it.
+      projectEngaged(session.project) &&
       !session.paused &&
       session.leases.size > 0
     );
   }
 
   ensureStarted(project: ProjectState, manual = true): Promise<string> {
-    if (!previewable(project))
+    if (!supportsWebPreview(project))
       return Promise.reject(
         new ProjectWorkspaceError(
           "Enable Web preview in project settings first.",
@@ -358,7 +356,7 @@ export class PreviewManager {
     reinstall: boolean,
     automatic: boolean,
   ): Promise<string> {
-    if (!previewable(project))
+    if (!supportsWebPreview(project))
       throw new ProjectWorkspaceError(
         "Enable Web preview in project settings first.",
       );
@@ -384,8 +382,7 @@ export class PreviewManager {
         throw new ProjectWorkspaceError(
           "This project's preview needs its plugin, which isn't available here.",
         );
-      // A web story is its own page: the folder is served as it is, whatever
-      // scripts it carries. A plugin-built game is served once it is built.
+      // A plugin-built game is served once it is built.
       const workspace = built
         ? {
             runnable: true,
@@ -394,9 +391,7 @@ export class PreviewManager {
             relativePath: ".",
             error: undefined,
           }
-        : await resolvePreviewWorkspace(project.type === "interactive-story"
-          ? { workspacePath: project.workspacePath, startupDirectory: ".", previewMode: "static" }
-          : project);
+        : await resolvePreviewWorkspace(project);
       assertCurrent();
       if (!workspace.runnable) {
         const message = workspace.error ?? "Workspace is not runnable yet";
@@ -405,7 +400,7 @@ export class PreviewManager {
           !(await hasProjectFiles(workspace.absolutePath))
         )
           throw new PreviewNotReadyError(message);
-        throw new ProjectWorkspaceError(message);
+        throw new ProjectWorkspaceError(message, workspace.issue);
       }
       await this.#stopping.get(project.id);
       assertCurrent();
@@ -640,7 +635,6 @@ export class PreviewManager {
         },
         {
           port: preferredPort,
-          ...(project.type === "interactive-story" ? { story: { bridge: storyWebEditorBridge } } : {}),
           onActivity: (id, active) => {
             if (proxyHandle && this.#proxies.get(project.id) === proxyHandle)
               this.touch(project, `page:${id}`, active);
@@ -731,6 +725,7 @@ export class PreviewManager {
                 : cause instanceof Error
                   ? cause.message
                   : String(cause),
+            issue: cause instanceof ProjectWorkspaceError ? cause.issue : undefined,
           });
       } else if (
         operation.automatic &&
@@ -744,6 +739,7 @@ export class PreviewManager {
               : cause instanceof Error
                 ? cause.message
                 : String(cause),
+          issue: cause instanceof ProjectWorkspaceError ? cause.issue : undefined,
         });
       }
       if (this.#operations.get(project.id) === operation)
@@ -786,6 +782,7 @@ export class PreviewManager {
       phase: undefined,
       url: undefined,
       error: undefined,
+      issue: undefined,
       diagnostic: undefined,
       diagnostics: [],
       stopReason: reason,
@@ -1124,24 +1121,6 @@ export function isPreviewSourceChange(filename: string): boolean {
     !path.extname(name) ||
     /\.(?:pid|log|tmp|swp)$/i.test(name)
   );
-}
-
-// What Design writes in canvas/ (src/daemon/canvas-workspace.ts): its index,
-// lists and instructions, and one file per board, layout, document, table and
-// schema. Anything else there may be the game's.
-const DESIGN_CANVAS_FILES = new Set(["index.json", "assets.json", "jobs.json", "AGENTS.md", "README.md"]);
-const DESIGN_CANVAS_ENTRIES: Record<string, RegExp> = {
-  boards: /^[^/]+\.json$/,
-  editor: /^[^/]+\.json$/,
-  tables: /^[^/]+\.json$/,
-  documents: /^[^/]+\.md$/,
-  schemas: /^[^/]+\.schema\.json$/,
-};
-
-function isDesignCanvasFile(parts: string[]): boolean {
-  if (parts[0] !== "canvas") return false;
-  if (parts.length === 2) return DESIGN_CANVAS_FILES.has(parts[1]);
-  return parts.length === 3 && Object.hasOwn(DESIGN_CANVAS_ENTRIES, parts[1]) && DESIGN_CANVAS_ENTRIES[parts[1]].test(parts[2]);
 }
 
 /**

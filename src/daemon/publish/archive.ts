@@ -7,28 +7,24 @@ import { ZipFile } from "yazl";
 import type { ProjectState } from "../../shared/contracts.js";
 import { PROJECT_FILE_NAME } from "../../shared/project-file.js";
 import { isWebRuntimeProjectType } from "../../shared/project-runtime.js";
-import { PUBLISH_ARTIFACT_MAX_BYTES, PUBLISH_GAME_COVER_PATH } from "../../shared/publish-v1.js";
+import { PUBLISH_ARTIFACT_MAX_BYTES, PUBLISH_GAME_COVER_PATH, type PublishContents, type PublishContentsEntry } from "../../shared/publish-v1.js";
 import { packageManagerCommand, packageManagerRunArguments, resolvePackageManager } from "../package-manager.js";
 import { ensureProjectDependencies } from "../project-dependencies.js";
 import { previewDependencyDirectory } from "../preview-launch.js";
 import { projectProcessEnvironment } from "../project-process.js";
 import { resolveStartupDirectory } from "../projects.js";
-import { buildPlayableProject } from "../playable-project.js";
-import { isCloudConfig, type CloudConfig } from "@ohmygame/sdk/cloud-protocol";
-import { isMultiplayerManifestConfig, isRecord, sameMultiplayerConfig, type MultiplayerManifestConfig } from "@ohmygame/sdk/protocol";
-import { isGameAccountConfig, type GameAccountConfig } from "@ohmygame/sdk/account-protocol";
-import { isWebStory, publishableWebStoryFiles } from "../story-web-project.js";
+import { isCloudConfig, type CloudConfig } from "@ohmygame/game-sdk/cloud-protocol";
+import { isMultiplayerManifestConfig, isRecord, sameMultiplayerConfig, type MultiplayerManifestConfig } from "@ohmygame/game-sdk/protocol";
+import { isGameAccountConfig, type GameAccountConfig } from "@ohmygame/game-sdk/account-protocol";
 import { compressArchiveFile } from "../archive-compression.js";
 import { PublishMediaOptimizer } from "./media.js";
+import { isDesignCanvasFile } from "../canvas-files.js";
 
 interface PackageJson {
   scripts?: { build?: unknown };
   dependencies?: Record<string, unknown>;
   devDependencies?: Record<string, unknown>;
 }
-
-/** Why a story made before web stories cannot be built or published yet. */
-const STORY_NEEDS_UPGRADE = "This story was made before stories played as their own web page. Open it in the Story editor, which upgrades it, then try again.";
 
 /** What a build is for: OhMyGame's publishing, the local debug publisher, or an export to host elsewhere. */
 type BuildPurpose = "publish" | "local" | "export";
@@ -133,48 +129,35 @@ export class ArtifactBuilder {
   async #prepare(project: ProjectState, cover?: Buffer, maxBytes?: number, multiplayer?: MultiplayerManifestConfig, purpose: BuildPurpose = "publish"): Promise<PreparedArtifact & { folder(): Promise<string> }> {
     const localTesting = purpose === "local";
     const temporaries: string[] = [];
-    const media = maxBytes !== undefined && project.type === "interactive-story"
-      ? new PublishMediaOptimizer((child) => this.#running.set(project.id, child))
+    // What publishes is optimized; an export stays as the game made it.
+    const media = maxBytes !== undefined
+      ? new PublishMediaOptimizer()
       : undefined;
     const dispose = async () => {
       await Promise.all(temporaries.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
       await media?.close();
     };
     try {
-      if (project.type === "interactive-story" && multiplayer) throw new PublishError("Interactive Stories do not have a multiplayer adapter. Use a Web Game with a server adapter.");
-      let source: string;
-      let declared: unknown;
-      if (project.type === "interactive-story") {
-        // A story from before web stories plays once the editor has upgraded it.
-        if (!await isWebStory(project.workspacePath)) throw new PublishError(STORY_NEEDS_UPGRADE);
-        source = await prepareWebStory(project);
-        temporaries.push(source);
-      } else {
-        const workspacePath = isWebRuntimeProjectType(project.type)
-          ? await publishStartupDirectory(project)
-          : project.workspacePath;
-        declared = (await readOptionalManifest(workspacePath, "multiplayer.json")).multiplayer;
-        source = await prepareSource(workspacePath, (child) => this.#running.set(project.id, child), project);
-      }
+      const workspacePath = isWebRuntimeProjectType(project.type)
+        ? await publishStartupDirectory(project)
+        : project.workspacePath;
+      const declared = (await readOptionalManifest(workspacePath, "multiplayer.json")).multiplayer;
+      const source = await prepareSource(workspacePath, (child) => this.#running.set(project.id, child), project);
       const updates: Record<string, unknown> = {};
-      // Games that load the SDK have a manifest; sign-in and cloud saves come with publishing, never local builds.
-      let sdk = false;
       // A game set up for multiplayer in OhMyGame declares its local deployment; publishing
       // registers the same rooms with OhMyGame's game service once the game has its ID.
-      let register: MultiplayerManifestConfig | undefined;
-      if (project.type !== "interactive-story") {
-        register = purpose === "publish" && !multiplayer ? await localDeployment(source, declared) : undefined;
-        if (register && !this.#gameServiceUrl)
-          throw new PublishError("Publishing a multiplayer game needs OhMyGame's game service. Set OHMYGAME_GAME_SERVICE_URL.");
-        // An export may name the local service; it is still checked to match what the game declares.
-        const configured = register ? undefined : await readMultiplayerConfig(source, multiplayer, declared, purpose !== "publish");
-        if (configured && purpose !== "export") {
-          await checkMultiplayerDeployment(configured, localTesting, this.#gameServiceUrl);
-          if (multiplayer) updates.multiplayer = configured;
-        }
-        sdk = !localTesting && await hasManifest(source);
-        if (sdk && this.#account) updates.account = this.#account;
+      const register: MultiplayerManifestConfig | undefined = purpose === "publish" && !multiplayer ? await localDeployment(source, declared) : undefined;
+      if (register && !this.#gameServiceUrl)
+        throw new PublishError("Publishing a multiplayer game needs OhMyGame's game service. Set OHMYGAME_GAME_SERVICE_URL.");
+      // An export may name the local service; it is still checked to match what the game declares.
+      const configured = register ? undefined : await readMultiplayerConfig(source, multiplayer, declared, purpose !== "publish");
+      if (configured && purpose !== "export") {
+        await checkMultiplayerDeployment(configured, localTesting, this.#gameServiceUrl);
+        if (multiplayer) updates.multiplayer = configured;
       }
+      // Games that load the SDK have a manifest; sign-in and cloud saves come with publishing, never local builds.
+      const sdk = !localTesting && await hasManifest(source);
+      if (sdk && this.#account) updates.account = this.#account;
       const built = source;
       // The folder that publishes: the build, with the manifest entries publishing writes.
       const folder = async (gameId?: string, publication: { accessToken?: string } = {}) => {
@@ -258,7 +241,6 @@ async function readMultiplayerConfig(source: string, requested?: MultiplayerMani
     if (other !== undefined && (!isMultiplayerManifestConfig(other, options) || !sameMultiplayerConfig(value, other)))
       throw new PublishError("The source, build and requested multiplayer deployments do not match.");
   }
-  if (manifest.runtime === "playable-nodes") throw new PublishError("Interactive Stories do not have a multiplayer adapter.");
   return value;
 }
 
@@ -323,8 +305,8 @@ async function checkMultiplayerDeployment(config: MultiplayerManifestConfig, loc
 
 /** Only games that play as a web page have a web build. */
 export function assertBuildable(project: ProjectState): void {
-  if (project.pluginType?.preview === "native" || (project.type !== "interactive-story" && !isWebRuntimeProjectType(project.type)))
-    throw new PublishError("Build requires a Web Game, General Game or Interactive Story project");
+  if (project.pluginType?.preview === "native" || !isWebRuntimeProjectType(project.type))
+    throw new PublishError("Build requires a Web Game or General Game project");
 }
 
 async function publishStartupDirectory(project: ProjectState): Promise<string> {
@@ -332,36 +314,6 @@ async function publishStartupDirectory(project: ProjectState): Promise<string> {
     return (await resolveStartupDirectory(project.workspacePath, project.startupDirectory ?? ".")).absolutePath;
   } catch (cause) {
     throw new PublishError(cause instanceof Error ? cause.message : String(cause));
-  }
-}
-
-/**
- * A web story publishes as its own page: the files that play it, checked
- * against the publish rules first, as a static site.
- */
-async function prepareWebStory(project: ProjectState): Promise<string> {
-  try {
-    if (!await buildPlayableProject(project.workspacePath, "publish")) throw new Error("This project has no graph.json.");
-  } catch (cause) {
-    throw new PublishError(cause instanceof Error ? cause.message : String(cause));
-  }
-  let files: string[];
-  try {
-    files = await publishableWebStoryFiles(project.workspacePath);
-  } catch (cause) {
-    throw new PublishError(cause instanceof Error ? cause.message : String(cause));
-  }
-  const output = await mkdtemp(path.join(tmpdir(), "ohmygame-web-story-build-"));
-  try {
-    for (const relative of files) {
-      const destination = path.join(output, ...relative.split("/"));
-      await mkdir(path.dirname(destination), { recursive: true });
-      await cp(path.join(project.workspacePath, ...relative.split("/")), destination);
-    }
-    return output;
-  } catch (cause) {
-    await rm(output, { recursive: true, force: true });
-    throw cause;
   }
 }
 
@@ -433,16 +385,66 @@ async function createZip(source: string, plugin = false, cover?: Buffer, maxByte
   return completed;
 }
 
+const PUBLISH_CONTENTS_LISTED = 8;
+
+/**
+ * What publishing would package, without building: the files a static game
+ * publishes, or the last build of a game with a build script. Sizes are
+ * before packing and before publishing's lossless media optimization.
+ */
+export async function publishContents(project: ProjectState): Promise<PublishContents> {
+  assertBuildable(project);
+  const pending: PublishContents = { source: "pending", bytes: 0, files: 0, folders: [], largest: [] };
+  let root: string;
+  let files: string[];
+  let source: PublishContents["source"] = "files";
+  try {
+    root = await publishStartupDirectory(project);
+    if (await readPackageJson(root)) {
+      const output = await findBuildOutput(root);
+      if (!output) return pending;
+      root = output;
+      source = "build";
+    } else if (!await exists(path.join(root, "index.html"))) return pending;
+    files = await filesIn(root);
+  } catch (cause) {
+    // Publishing says what's wrong with the game; until then its contents aren't known.
+    if (cause instanceof PublishError || (cause as NodeJS.ErrnoException).code === "ENOENT") return pending;
+    throw cause;
+  }
+  const sized: PublishContentsEntry[] = [];
+  for (const file of files) {
+    const stats = await stat(path.join(root, ...file.split("/"))).catch(() => undefined);
+    if (stats?.isFile()) sized.push({ path: file, bytes: stats.size });
+  }
+  const folders = new Map<string, number>();
+  for (const file of sized) {
+    const top = file.path.includes("/") ? `${file.path.slice(0, file.path.indexOf("/"))}/` : file.path;
+    folders.set(top, (folders.get(top) ?? 0) + file.bytes);
+  }
+  const largestFirst = (a: PublishContentsEntry, b: PublishContentsEntry) => b.bytes - a.bytes || a.path.localeCompare(b.path);
+  return {
+    source,
+    bytes: sized.reduce((total, file) => total + file.bytes, 0),
+    files: sized.length,
+    folders: [...folders].map(([folder, bytes]) => ({ path: folder, bytes })).sort(largestFirst).slice(0, PUBLISH_CONTENTS_LISTED),
+    largest: [...sized].sort(largestFirst).slice(0, PUBLISH_CONTENTS_LISTED),
+  };
+}
+
 async function filesIn(root: string, relative = "", plugin = false): Promise<string[]> {
   const files: string[] = [];
   const directory = path.join(root, relative);
-  for (const entry of (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+  const entries = (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
+  const projectRoot = !plugin && !relative && entries.some((entry) => entry.isFile() && entry.name === PROJECT_FILE_NAME);
+  for (const entry of entries) {
     if (ignored(entry.name, relative, plugin) || entry.isSymbolicLink()) continue;
     const child = relative ? `${relative}/${entry.name}` : entry.name;
     if (entry.isDirectory()) files.push(...await filesIn(root, child, plugin));
     else if (entry.isFile()) files.push(child);
   }
-  return files;
+  // A game served from the project's root leaves out what Design keeps in its canvas/ folder, not the game's own files there.
+  return projectRoot ? files.filter((file) => !isDesignCanvasFile(file.split("/"))) : files;
 }
 
 async function readPackageJson(workspacePath: string): Promise<PackageJson | undefined> {

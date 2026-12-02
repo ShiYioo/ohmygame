@@ -14,7 +14,7 @@ runs:
         node-version: 22.19.0
     - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       with:
-        bun-version: 1.4.2
+        bun-version: 1.4.5
     # Cache the installed tree before any tests or builds can write to it.
     - name: Restore Windows dependencies
       if: runner.os == 'Windows'
@@ -38,7 +38,7 @@ runs:
     - shell: bash
       run: echo "BUN_INSTALL_CACHE_DIR=${{ runner.temp }}/bun-store" >> "$GITHUB_ENV"
     # Run after an extract too: the archive loses the workspace links under
-    # node_modules (such as @ohmygame/sdk), and this puts them back.
+    # node_modules (such as @ohmygame/game-sdk), and this puts them back.
     - shell: bash
       run: bun install --frozen-lockfile
     - name: Pack Windows dependencies

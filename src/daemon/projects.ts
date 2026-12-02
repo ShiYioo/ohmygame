@@ -1,31 +1,30 @@
 import { migratedMediaModel, type MediaMigrationState } from "./media-model-migration.js";
 import { mapConcurrent } from "./map-concurrent.js";
 import { PREVIEW_SETTING_KEYS, previewSettings, validPreviewSettings, validatePreviewSettings, type ProjectPreviewSettings } from "../shared/preview-settings.js";
-import { createHash, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { access, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { access, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isPreviewViewport, MEDIA_MODEL_USAGES } from "../shared/contracts.js";
 import { hasGamePage, withRename, type GameRename } from "../shared/publish-v1.js";
 import { parseProjectAppearance } from "../shared/project-appearance.js";
-import type { LibraryAssetProject, MediaModelDefaults, ProjectAppearance, PreviewViewport, ProjectCoverMode, ProjectCoverState, ProjectPackageManager, ProjectRunSettings, ProjectState, ProjectType, PublicationState, ToolJob } from "../shared/contracts.js";
+import type { MediaModelDefaults, ProjectAppearance, PreviewViewport, ProjectCoverMode, ProjectCoverState, ProjectOrigin, ProjectPackageManager, ProjectRunSettings, ProjectState, ProjectType, PublicationState, ToolJob } from "../shared/contracts.js";
 import { defaultProjectName } from "../shared/project-names.js";
-import { buildsWebPreview, isProjectType, isWebRuntimeProjectType, PLUGIN_PROJECT_KINDS, supportsWebPreview } from "../shared/project-runtime.js";
+import { buildsWebPreview, isProjectType, isWebRuntimeProjectType, PLUGIN_PROJECT_KINDS, projectEngaged, supportsWebPreview } from "../shared/project-runtime.js";
 import { deleteAssetMetadata, readAssetMetadata, renameAssetMetadata, writeAssetMetadata } from "./asset-metadata.js";
-import { getWorkspaceMedia, workspaceMediaInfo, resolveWorkspaceDirectory, resolveWorkspaceEntry, WorkspaceError } from "./workspace.js";
-import { copyMediaFile, type AssetLibrary } from "./asset-library.js";
+import { getWorkspaceMedia, resolveWorkspaceDirectory, resolveWorkspaceEntry } from "./workspace.js";
+import { legacyLibrary, type LegacyLibrary } from "./legacy-story-assets.js";
 import { isProjectPackageManager } from "./package-manager.js";
-import { validateNodeGraph } from "../shared/playable-graph-validation.js";
-import type { NodeGraph } from "../shared/playable-nodes.js";
-import { canvasLibraryAssetUsage, canvasReferencesAsset, removeCanvasAssetReferences, renameCanvasAssetPaths } from "./canvas-workspace.js";
+import { removeCanvasAssetReferences, renameCanvasAssetPaths } from "./canvas-workspace.js";
 import { readCanvasAssets } from "./canvas-assets.js";
 import { readCanvasFile, writeCanvasJson } from "./canvas-files.js";
 import { writeAudioCompanions } from "./audio-files.js";
+import type { AudioAssetData } from "../shared/audio.js";
 import { ProjectCovers } from "./project-covers.js";
 import { PROJECT_SETTING_KEYS, PROJECT_SETTING_KINDS, projectSettingKind, projectSettings, projectSettingsFileText, type ProjectArchiveSettings, type ProjectSettingKind, type ProjectSettings } from "../shared/project-archive.js";
-import { projectTypePlugin } from "../shared/project-file.js";
-import { readProjectFile, writeProjectFile } from "./project-plugins.js";
-import { AGENT_ATTACHMENTS_DIRECTORY, ASSET_PREVIEWS_DIRECTORY, PROJECT_DATA_DIRECTORY, PROJECT_LOCAL_DIRECTORY, PROJECT_PANELS_DIRECTORY, PROJECT_SETTINGS_FILE, PROJECT_SETTINGS_VERSION } from "../shared/project-layout.js";
+import { PROJECT_FILE_NAME, projectTypePlugin } from "../shared/project-file.js";
+import { readProjectFile, migrateStoryProjectFile, writeProjectFile } from "./project-plugins.js";
+import { AGENT_ATTACHMENTS_DIRECTORY, ASSET_PREVIEWS_DIRECTORY, CONVERSATION_REFERENCES_DIRECTORY, PROJECT_DATA_DIRECTORY, PROJECT_MEDIA_DIRECTORY, PROJECT_LOCAL_DIRECTORY, PROJECT_PLUGINS_DIRECTORY, PROJECT_SETTINGS_FILE, PROJECT_SETTINGS_VERSION } from "../shared/project-layout.js";
 import { migrateProjectLayout, realFolders } from "./project-layout.js";
 
 const PROJECT_LOAD_CONCURRENCY = 8;
@@ -56,13 +55,20 @@ interface ProjectMetadata extends ProjectPreviewSettings {
   publication?: PublicationState;
   mediaModelDefaults?: MediaModelDefaults;
   appearance?: ProjectAppearance;
+  /** Where a project from elsewhere came from; missing for one made here. */
+  origin?: ProjectOrigin;
+  /** When the person first played or messaged a project from elsewhere. */
+  engagedAt?: string;
 }
 
-type MetadataChanges = Partial<Pick<ProjectMetadata, "pluginType" | "name" | "nameSource" | "updatedAt" | "webPreviewEnabled" | "startupDirectory" | "startupScript" | "packageManager" | "previewPath" | "previewViewport" | "publication" | "mediaModelDefaults" | "appearance" | keyof ProjectPreviewSettings>>;
+type MetadataChanges = Partial<Pick<ProjectMetadata, "engagedAt" | "pluginType" | "name" | "nameSource" | "updatedAt" | "webPreviewEnabled" | "startupDirectory" | "startupScript" | "packageManager" | "previewPath" | "previewViewport" | "publication" | "mediaModelDefaults" | "appearance" | keyof ProjectPreviewSettings>>;
 
-export class ProjectLibraryReferenceError extends Error {}
 
-export class ProjectWorkspaceError extends Error {}
+export class ProjectWorkspaceError extends Error {
+  constructor(message?: string, readonly issue?: PreviewWorkspaceStatus["issue"]) {
+    super(message);
+  }
+}
 
 /** A change or copy of settings that can't be read now; routes without their own handling answer 409. */
 export class ProjectSettingsUnknownError extends ProjectWorkspaceError {
@@ -84,7 +90,6 @@ interface LoadedMetadata {
   missing: boolean;
 }
 
-const PLAYABLE_GRAPH_FILE = "graph.json";
 
 export function workspaceEntryName(value: string): string {
   const name = value.trim();
@@ -94,17 +99,13 @@ export function workspaceEntryName(value: string): string {
 
 function assertEditableWorkspacePath(value: string): void {
   const normalized = value.replaceAll("\\", "/");
-  // The project's panels are the one part of OhMyGame's folder the file browser shows.
-  const panel = normalized.startsWith(`${PROJECT_PANELS_DIRECTORY}/`);
-  const parts = (panel ? normalized.slice(PROJECT_PANELS_DIRECTORY.length + 1) : normalized).split("/");
+  // The plugins the project carries are the part of OhMyGame's folder the file browser
+  // shows; its media and the images sent in conversations show among the project's assets.
+  const plugin = normalized.startsWith(`${PROJECT_PLUGINS_DIRECTORY}/`);
+  const media = [CONVERSATION_REFERENCES_DIRECTORY, PROJECT_MEDIA_DIRECTORY].find((folder) => normalized.startsWith(`${folder}/`));
+  const parts = (plugin ? normalized.slice(PROJECT_PLUGINS_DIRECTORY.length + 1) : media ? normalized.slice(media.length + 1) : normalized).split("/");
   if (parts.some((part) => [".git", ".data", PROJECT_DATA_DIRECTORY].includes(part))) throw new ProjectAssetError("Internal project files cannot be changed here", 400);
-  if (!panel && parts[0] === "canvas") throw new ProjectAssetError("Manage Canvas documents and boards in Design", 409);
-}
-
-async function assetDigest(file: string): Promise<string> {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(file)) hash.update(chunk);
-  return hash.digest("hex");
+  if (!plugin && parts[0] === "canvas") throw new ProjectAssetError("Manage Canvas documents and boards in Design", 409);
 }
 
 export class ProjectManager {
@@ -120,10 +121,16 @@ export class ProjectManager {
   readonly #removedDirectory: string;
   #location?: string;
 
-  /** Told when a generated asset is saved in a project, or one from the Library is added to it. */
+  /** Whether an installed plugin recognizes a folder as its engine's project; a General project there starts with the web preview off. */
+  recognizesEngine?: (folder: string) => Promise<boolean>;
+
+  /** Told when a generated asset is saved in a project, or a media file is added to it. */
   onAssetAdded?: (project: ProjectState, asset: { path: string; origin: "generated" | "imported"; prompt?: string }) => void;
 
-  constructor(dataDirectory: string, private readonly assetLibrary?: AssetLibrary, private readonly onListChange?: () => void, private readonly mediaMigrations: MediaMigrationState = {}) {
+  readonly #legacyLibrary: LegacyLibrary;
+
+  constructor(dataDirectory: string, private readonly onListChange?: () => void, private readonly mediaMigrations: MediaMigrationState = {}) {
+    this.#legacyLibrary = legacyLibrary(dataDirectory);
     this.#projectsDirectory = path.join(dataDirectory, "projects");
     this.#locationFile = path.join(dataDirectory, "project-location.json");
     this.#removedDirectory = path.join(dataDirectory, "removed-projects");
@@ -209,7 +216,7 @@ export class ProjectManager {
       async (entry) => {
         const projectDirectory = path.join(this.#projectsDirectory, entry.name);
         try {
-          const read = await readProject(projectDirectory, entry.name, (await lstat(projectDirectory)).mtime.toISOString());
+          const read = await readProject(projectDirectory, entry.name, (await lstat(projectDirectory)).mtime.toISOString(), this.#legacyLibrary);
           const { metadata } = read;
           const migrated = this.#migrateMediaDefaults(metadata);
           const workspacePath = metadata.workspacePath ?? path.join(projectDirectory, "workspace");
@@ -255,9 +262,7 @@ export class ProjectManager {
       : path.join(projectDirectory, "workspace");
     const updatedAt = new Date().toISOString();
     // A folder is the type its `ohmygame.json` names, and a folder that was a project before brings back its name and settings.
-    const named = hasExternalWorkspace ? await readFolderType(workspacePath) : "missing";
-    const asked = fileTypeOf({ type, pluginType });
-    if (typeof named === "object" && asked && named.type !== asked) throw new ProjectWorkspaceError(`The folder's ohmygame.json says it is ${named.type}`);
+    if (hasExternalWorkspace) await readFolderType(workspacePath, this.#legacyLibrary, fileTypeOf({ type, pluginType }));
     const found = hasExternalWorkspace ? await readFolderSettings(workspacePath) : undefined;
     const kept = typeof found === "object" ? found : undefined;
     const metadata: ProjectMetadata = {
@@ -268,7 +273,7 @@ export class ProjectManager {
       nameSource: name?.trim() || kept ? "manual" : "default",
       type,
       ...(pluginType ? { pluginType } : {}),
-      ...(type === "general" ? { webPreviewEnabled: kept?.webPreviewEnabled ?? (pluginType ? pluginType.preview === "web" : true) } : {}),
+      ...(type === "general" ? { webPreviewEnabled: kept?.webPreviewEnabled ?? (pluginType ? pluginType.preview === "web" : !hasExternalWorkspace || await mayPreviewOnWeb(workspacePath, this.recognizesEngine)) } : {}),
       updatedAt,
       ...(hasExternalWorkspace ? { workspacePath } : {}),
     };
@@ -279,6 +284,9 @@ export class ProjectManager {
     await migrateProjectLayout(workspacePath);
     // A folder that is empty stays so until its type or example fills it; then `storeSettings`, or the next change, writes them.
     const empty = !(await readdir(workspacePath)).some((item) => item !== ".DS_Store");
+    // A folder that already had files came from elsewhere, so it doesn't run until the person starts it.
+    // A plugin's workspace is the Plugin Builder's own folder.
+    if (hasExternalWorkspace && !empty && type !== "plugin") metadata.origin = "opened";
     this.#settings.set(id, await this.#writeProject(projectDirectory, workspacePath, metadata, found === "unreadable" ? "unknown" : "pending", !empty));
     // The app's own types are named from the start, so the first turn's snapshot already holds the file.
     // A plugin's type is named by its plugin, which pins its version there.
@@ -298,28 +306,6 @@ export class ProjectManager {
 
   get(id: string): ProjectState | undefined { return this.#projects.get(id); }
 
-  async ensureLibraryAsset(id: string, assetPath: string): Promise<string> {
-    const project = this.#projects.get(id);
-    if (!project) throw new Error(`Project not found: ${id}`);
-    if (!this.assetLibrary) throw new ProjectAssetError("Asset Library is not configured", 503);
-    const metadata = await readAssetMetadata(project.workspacePath);
-    const media = await getWorkspaceMedia(project.workspacePath, assetPath);
-    const digest = await assetDigest(media.absolutePath);
-    const existing = metadata.libraryAssets[media.relativePath];
-    if (existing && this.assetLibrary.get(existing)) {
-      const original = await this.assetLibrary.content(existing);
-      if (await assetDigest(original.absolutePath) === digest) return existing;
-    }
-    const asset = await this.assetLibrary.addFile(path.basename(assetPath), media.absolutePath, {
-      origin: metadata.origins[media.relativePath] ?? "workspace",
-      purpose: metadata.purposes[media.relativePath],
-      ...(metadata.prompts[assetPath] ? { prompt: metadata.prompts[assetPath] } : {}),
-      sourceKey: `project:${id}:${media.relativePath}:${digest}`,
-    });
-    await this.#writeAssetMetadata(id, () => writeAssetMetadata(project.workspacePath, media.relativePath, { libraryAssetId: asset.id }));
-    return asset.id;
-  }
-
   async rename(id: string, name: string): Promise<ProjectState> {
     const project = this.#projects.get(id);
     if (!project) throw new Error(`Project not found: ${id}`);
@@ -335,14 +321,6 @@ export class ProjectManager {
     if (!project || !normalized) return undefined;
     const saved = await this.#save(project, { name: normalized, nameSource: "ai" });
     return saved ? project : undefined;
-  }
-
-  async setStartupDirectory(id: string, startupDirectory: string): Promise<ProjectState> {
-    const project = this.#projects.get(id);
-    if (!project) throw new Error(`Project not found: ${id}`);
-    // The rest of the run settings stay as the folder has them now.
-    await this.readySettings(id);
-    return this.setRunSettings(id, { ...projectRunSettings(project), startupDirectory });
   }
 
   async setRunSettings(id: string, input: ProjectRunSettings): Promise<ProjectState> {
@@ -384,7 +362,8 @@ export class ProjectManager {
       updatedAt: new Date().toISOString(),
     });
     if (project.type === "general" && (!webPreviewEnabled || ["waiting", "stopped"].includes(project.preview.status))) {
-      project.preview = { ...project.preview, status: status?.runnable ? "stopped" : "waiting" };
+      // What kept it from starting before may not be the reason now.
+      project.preview = { ...project.preview, status: status?.runnable ? "stopped" : "waiting", issue: status?.issue };
     }
     return project;
   }
@@ -437,6 +416,9 @@ export class ProjectManager {
       ...(source.previewViewport ? { previewViewport: source.previewViewport } : {}),
       ...(source.mediaModelDefaults ? { mediaModelDefaults: structuredClone(source.mediaModelDefaults) } : {}),
       ...(source.appearance ? { appearance: structuredClone(source.appearance) } : {}),
+      // A copy of a project from elsewhere runs no sooner than the project did.
+      ...(source.origin ? { origin: source.origin } : {}),
+      ...(source.engagedAt ? { engagedAt: source.engagedAt } : {}),
     };
     try {
       await cp(source.workspacePath, path.join(duplicateDirectory, "workspace"), {
@@ -476,11 +458,16 @@ export class ProjectManager {
   async import(workspacePath: string, settings: ProjectSettings | ProjectArchiveSettings): Promise<ProjectState> {
     const manifest = "type" in settings ? { type: settings.type, ...(settings.pluginType ? { pluginType: settings.pluginType } : {}) } : undefined;
     if (manifest && !isProjectType(manifest.type)) throw new ProjectWorkspaceError("The project type is not supported");
-    const named = await readFolderType(workspacePath);
-    if (named === "unreadable") throw new ProjectWorkspaceError("The project's ohmygame.json is invalid");
-    const typed = typeof named === "object"
-      ? typeFromFile(named.type, "kind" in settings ? settings.kind : manifest && projectSettingKind(manifest), manifest)
-      : manifest ?? { type: ("kind" in settings ? settings.kind : undefined) ?? "web-game" };
+    // compat: since beta.5.12, keep until a major version. Normalize the ZIP's private
+    // staging copy here, independently of the shorter migration window for installed projects.
+    const named = await readProjectFile(workspacePath, true);
+    if (named && !named.ok) throw new ProjectWorkspaceError("The project's ohmygame.json is invalid");
+    const kind = ("kind" in settings ? settings.kind : manifest && projectSettingKind(manifest))
+      ?? (named?.legacyStory ? "web-game" : undefined);
+    if (named?.legacyStory) {
+      await writeFile(path.join(workspacePath, PROJECT_FILE_NAME), `${JSON.stringify(named.file, null, 2)}\n`);
+    }
+    const typed = named ? typeFromFile(named.file.type, kind, manifest) : manifest ?? { type: kind ?? "web-game" };
     const id = randomUUID();
     const updatedAt = new Date().toISOString();
     const staging = await this.createImportStaging();
@@ -489,7 +476,7 @@ export class ProjectManager {
       const candidate = {
         ...Object.fromEntries(PROJECT_SETTING_KEYS.filter((key) => settings[key] !== undefined).map((key) => [key, settings[key]])),
         ...typed,
-        version: 1, id, nameSource: "manual", updatedAt,
+        version: 1, id, nameSource: "manual", updatedAt, origin: "imported",
       };
       try {
         // Imported settings pass the same checks as saved ones, before writing.
@@ -577,7 +564,8 @@ export class ProjectManager {
     if (!project) throw new Error(`Project not found: ${id}`);
     if (project.preview.status !== "waiting" && project.preview.status !== "stopped") return project;
     const runnable = await isRunnableStartupWorkspace(project);
-    project.preview = { ...project.preview, status: runnable ? "stopped" : "waiting" };
+    // A folder that now starts no longer lacks a web project; the next start says what else is missing.
+    project.preview = { ...project.preview, status: runnable ? "stopped" : "waiting", ...(runnable ? { issue: undefined } : {}) };
     return project;
   }
 
@@ -585,6 +573,23 @@ export class ProjectManager {
     const project = this.#projects.get(id);
     if (!project) throw new Error(`Project not found: ${id}`);
     await this.#save(project, { updatedAt: new Date().toISOString() });
+  }
+
+  /**
+   * Records the person's first Play or message in a project from elsewhere,
+   * after which it runs as one made here does. True when this was the first.
+   */
+  async engage(id: string): Promise<boolean> {
+    const project = this.#projects.get(id);
+    if (!project) throw new Error(`Project not found: ${id}`);
+    if (projectEngaged(project)) return false;
+    let first = false;
+    await this.#save(project, (current) => {
+      if (projectEngaged(current)) return {};
+      first = true;
+      return { engagedAt: new Date().toISOString() };
+    });
+    return first;
   }
 
   /** The cover to show; none while the project shows the default template. */
@@ -634,10 +639,10 @@ export class ProjectManager {
     return this.#covers.set(coversDirectory(project), contents, source);
   }
 
-  async setCoverMode(id: string, mode: ProjectCoverMode, fallback?: Uint8Array): Promise<void> {
+  async setCoverMode(id: string, mode: ProjectCoverMode): Promise<void> {
     const project = this.#projects.get(id);
     if (!project) throw new Error(`Project not found: ${id}`);
-    await this.#covers.setMode(coversDirectory(project), mode, fallback);
+    await this.#covers.setMode(coversDirectory(project), mode);
   }
 
   async addGeneratedAsset(
@@ -647,31 +652,23 @@ export class ProjectManager {
     metadata: {
       prompt?: string;
       preview?: { bytes: Uint8Array; extension: "png" | "jpg" };
-      libraryAssetId?: string;
-      registerInLibrary?: boolean;
+      /** Which way a 3D model faces, for processing it later. */
+      forwardAxis?: "+X" | "+Z";
     } = {},
   ): Promise<string> {
     const project = this.#projects.get(id);
     if (!project) throw new Error(`Project not found: ${id}`);
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(fileName)) throw new Error(`Invalid asset name: ${fileName}`);
-    const assetsDirectory = path.join(project.workspacePath, "assets");
-    const generatedDirectory = path.join(assetsDirectory, "generated");
-    await ensureDirectory(project.workspacePath);
-    await ensureDirectory(assetsDirectory, true);
-    await ensureDirectory(generatedDirectory, true);
+    const folder = mediaFolder("generated");
+    const generatedDirectory = await importDirectory(project.workspacePath, folder);
 
-    const relativePath = path.join("assets", "generated", fileName);
+    const relativePath = path.join(...folder, fileName);
     const destination = path.join(generatedDirectory, fileName);
     const temporary = path.join(generatedDirectory, `.${fileName}.${randomUUID()}.tmp`);
     // The same asset saved again, as when an image is imported twice, is nothing new to hear about.
     const unchanged = await readFile(destination).then((existing) => Buffer.from(contents).equals(existing), () => false);
-    const linkedAssetId = metadata.registerInLibrary === false || !metadata.libraryAssetId || !this.assetLibrary?.get(metadata.libraryAssetId)
-      ? undefined
-      : metadata.libraryAssetId;
     try {
-      // Bytes the Library already stores are cloned from there, so the disk holds them once where it can.
-      if (linkedAssetId) await copyMediaFile((await this.assetLibrary!.content(linkedAssetId)).absolutePath, temporary);
-      else await writeFile(temporary, contents, { flag: "wx" });
+      await writeFile(temporary, contents, { flag: "wx" });
       await rename(temporary, destination);
     } finally {
       await rm(temporary, { force: true });
@@ -692,19 +689,12 @@ export class ProjectManager {
         await rm(previewTemporary, { force: true });
       }
     }
-    const libraryAssetId = metadata.registerInLibrary === false
-      ? undefined
-      : linkedAssetId ?? (await (workspaceMediaInfo(fileName) ? this.assetLibrary?.addFile(fileName, destination, {
-        origin: "generated",
-        ...(normalizedPrompt ? { prompt: normalizedPrompt } : {}),
-        sourceKey: `project:${id}:${assetPath}`,
-      }) : undefined))?.id;
     await this.#writeAssetMetadata(id, () => writeAssetMetadata(project.workspacePath, assetPath, {
       origin: "generated",
       purpose: "asset",
       ...(normalizedPrompt ? { prompt: normalizedPrompt } : {}),
       ...(previewPath ? { previewPath } : {}),
-      ...(libraryAssetId ? { libraryAssetId } : {}),
+      ...(metadata.forwardAxis ? { axis: metadata.forwardAxis } : {}),
     }));
     await this.touch(id);
     if (!unchanged) this.#assetAdded(project, { path: assetPath, origin: "generated", ...(normalizedPrompt ? { prompt: normalizedPrompt } : {}) });
@@ -725,53 +715,85 @@ export class ProjectManager {
     return (await readAssetMetadata(project.workspacePath)).prompts[assetPath];
   }
 
-  /** `origin`: what plugins hear the asset's copy came from; Canvas generations pass "generated". */
-  async materializeLibraryAsset(id: string, assetId: string, origin: "generated" | "imported" = "imported"): Promise<{ path: string; assetId: string }> {
+  /**
+   * Adds a media file to the project's media, under a free name beside the others, and returns its path.
+   * `origin`: what plugins hear it came from; Canvas generations pass "generated".
+   * A `reference`, such as an image sent in a conversation, is kept on this computer
+   * in `.ohmygame/local/references/` rather than with the game, and plugins don't hear of it.
+   */
+  async addMedia(
+    id: string,
+    name: string,
+    source: { file: string } | { bytes: Uint8Array },
+    options: { origin?: "generated" | "imported"; placement?: "asset" | "reference"; prompt?: string; audio?: AudioAssetData; source?: string } = {},
+  ): Promise<string> {
     const project = this.#projects.get(id);
-    if (!project) throw new Error(`Project not found: ${id}`);
-    if (!this.assetLibrary) throw new ProjectAssetError("Asset Library is not configured", 503);
-    const { asset, absolutePath } = await this.assetLibrary.content(assetId);
-    const added = await this.#writeAssetMetadata(id, async () => {
-      const metadata = await readAssetMetadata(project.workspacePath);
-      const stalePaths: string[] = [];
-      for (const [assetPath, linkedId] of Object.entries(metadata.libraryAssets)) {
-        if (linkedId !== assetId) continue;
-        try {
-          await getWorkspaceMedia(project.workspacePath, assetPath);
-          return { path: assetPath, assetId, existed: true };
-        } catch (error) {
-          if (!(error instanceof WorkspaceError)) throw error;
-          stalePaths.push(assetPath);
-        }
-      }
-      const assetPath = await this.#storeImportedAsset(id, asset.name, (temporary) => copyMediaFile(absolutePath, temporary));
-      if (asset.audio) await writeAudioCompanions(path.join(project.workspacePath, assetPath), asset.audio);
-      for (const stalePath of stalePaths) await deleteAssetMetadata(project.workspacePath, stalePath);
-      await writeAssetMetadata(project.workspacePath, assetPath, { libraryAssetId: assetId, origin: asset.origin, purpose: asset.purpose });
-      return { path: assetPath, assetId, existed: false };
+    if (!project) throw new ProjectAssetError("Project not found", 404);
+    const { origin = "imported", placement = "asset" } = options;
+    const prompt = options.prompt?.trim();
+    // The same image sent again in a conversation is the reference already kept.
+    if (placement === "reference" && "bytes" in source && validAssetName(name)) {
+      const kept = `${CONVERSATION_REFERENCES_DIRECTORY}/${name}`;
+      const same = await readFile(path.join(project.workspacePath, ...kept.split("/"))).then((bytes) => Buffer.from(source.bytes).equals(bytes), () => false);
+      if (same) return kept;
+    }
+    const assetPath = await this.#writeAssetMetadata(id, async () => {
+      const added = await this.#storeImportedAsset(id, name, (temporary) => "file" in source
+        ? copyFile(source.file, temporary, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE)
+        : writeFile(temporary, source.bytes, { flag: "wx" }),
+      placement === "reference" ? CONVERSATION_REFERENCES_DIRECTORY.split("/") : mediaFolder("imported"));
+      if (options.audio) await writeAudioCompanions(path.join(project.workspacePath, added), options.audio);
+      // A sound copied from another project keeps what its generation recorded beside it.
+      else if ("file" in source && await lstat(`${source.file}.audio.json`).then((stats) => stats.isFile(), () => false))
+        await copyFile(`${source.file}.audio.json`, path.join(project.workspacePath, `${added}.audio.json`), constants.COPYFILE_EXCL);
+      await writeAssetMetadata(project.workspacePath, added, {
+        origin: origin === "generated" ? "generated" : "uploaded",
+        purpose: placement === "reference" ? "reference" : "asset",
+        ...(prompt ? { prompt } : {}),
+        ...(options.source ? { source: options.source } : {}),
+      });
+      return added;
     });
-    if (!added.existed) this.#assetAdded(project, { path: added.path, origin, ...(asset.prompt ? { prompt: asset.prompt } : {}) });
-    return { path: added.path, assetId: added.assetId };
+    if (placement === "asset") this.#assetAdded(project, { path: assetPath, origin, ...(prompt ? { prompt } : {}) });
+    return assetPath;
+  }
+
+  /** The file a source result was added as (`addMedia`'s `source`), while it is still there. */
+  async sourcedMedia(id: string, source: string): Promise<string | undefined> {
+    const project = this.#projects.get(id);
+    if (!project) throw new ProjectAssetError("Project not found", 404);
+    const { sources } = await readAssetMetadata(project.workspacePath);
+    for (const [assetPath, recorded] of Object.entries(sources)) {
+      if (recorded !== source) continue;
+      const entry = await lstat(path.join(project.workspacePath, ...assetPath.split("/"))).catch(() => undefined);
+      if (entry?.isFile()) return assetPath;
+    }
+    return undefined;
   }
 
   /**
-   * Stores a file the canvas imported that is not a document, table or media asset, under `assets/files/`.
-   * A file from an imported folder names that folder's `assets/files/...` directory.
+   * Stores a file the canvas imported that is not a document, table or media asset, beside the
+   * project's other media (`.ohmygame/media/files/`),
+   * so it ships only once the game copies it into its own files.
+   * A file from an imported folder names that folder's directory there.
    */
-  async importWorkspaceFile(id: string, fileName: string, contents: Uint8Array, directory = "assets/files"): Promise<string> {
-    if (!this.#projects.has(id)) throw new ProjectAssetError("Project not found", 404);
-    const [assets, files, ...folder] = directory.split("/");
-    if (assets !== "assets" || files !== "files") throw new ProjectAssetError("Imported files belong under assets/files", 400);
-    return this.#mutateWorkspace(id, () => this.#storeImportedAsset(id, fileName, (temporary) => writeFile(temporary, contents, { flag: "wx" }), ["files", ...folder]));
+  async importWorkspaceFile(id: string, fileName: string, contents: Uint8Array, directory?: string): Promise<string> {
+    const project = this.#projects.get(id);
+    if (!project) throw new ProjectAssetError("Project not found", 404);
+    const files = mediaFolder("files");
+    const parts = directory?.split("/") ?? files;
+    if (parts.length < files.length || files.some((part, index) => parts[index] !== part)) throw new ProjectAssetError(`Imported files belong under ${files.join("/")}`, 400);
+    return this.#mutateWorkspace(id, () => this.#storeImportedAsset(id, fileName, (temporary) => writeFile(temporary, contents, { flag: "wx" }), parts));
   }
 
-  /** Creates the `assets/files/` folder a folder imported on the canvas fills; a repeated name gets a suffix. */
+  /** Creates the folder a folder imported on the canvas fills, beside the files it imports; a repeated name gets a suffix. */
   async createImportFolder(id: string, name: string): Promise<string> {
     const project = this.#projects.get(id);
     if (!project) throw new ProjectAssetError("Project not found", 404);
     if (!validAssetName(name)) throw new ProjectAssetError("Invalid folder name", 400);
+    const files = mediaFolder("files");
     return this.#mutateWorkspace(id, async () => {
-      const parent = await importDirectory(project.workspacePath, ["files"]);
+      const parent = await importDirectory(project.workspacePath, files);
       for (let suffix = 1; ; suffix += 1) {
         const candidate = suffix === 1 ? name : `${name}-${suffix}`;
         try {
@@ -781,12 +803,13 @@ export class ProjectManager {
           throw cause;
         }
         await this.touch(id);
-        return path.posix.join("assets", "files", candidate);
+        return path.posix.join(...files, candidate);
       }
     });
   }
 
-  async #storeImportedAsset(id: string, fileName: string, writeTemporary: (temporary: string) => Promise<unknown>, folder: readonly string[] = ["imported"]): Promise<string> {
+  /** `folder`: where it goes, from the workspace, one name each. */
+  async #storeImportedAsset(id: string, fileName: string, writeTemporary: (temporary: string) => Promise<unknown>, folder: readonly string[]): Promise<string> {
     const project = this.#projects.get(id);
     if (!project) throw new Error(`Project not found: ${id}`);
     if (!validAssetName(fileName)) throw new ProjectAssetError("Invalid asset name", 400);
@@ -805,7 +828,7 @@ export class ProjectManager {
       await rm(temporary, { force: true });
     }
     await this.touch(id);
-    return path.posix.join("assets", ...folder, candidate);
+    return path.posix.join(...folder, candidate);
   }
 
   async renameAsset(id: string, assetPath: string, name: string): Promise<string> {
@@ -926,63 +949,6 @@ export class ProjectManager {
     }
   }
 
-  async libraryAssetAssociations(onError: (project: ProjectState, cause: unknown) => void): Promise<Map<string, { projects: LibraryAssetProject[]; hasAssetUsage: boolean }>> {
-    const associations = new Map<string, { projects: LibraryAssetProject[]; hasAssetUsage: boolean }>();
-    for (const project of this.#projects.values()) {
-      if (project.workspaceAvailable === false) continue;
-      const metadata = await readAssetMetadata(project.workspacePath);
-      const usage = new Map<string, boolean>(Object.values(metadata.libraryAssets).map((id) => [id, false]));
-      try {
-        for (const [id, asAsset] of await canvasLibraryAssetUsage(project.workspacePath)) usage.set(id, asAsset);
-      } catch (cause) { onError(project, cause); }
-      if (project.type === "interactive-story" && await exists(path.join(project.workspacePath, PLAYABLE_GRAPH_FILE))) {
-        try {
-          const graph = await readNodeGraphForReferences(project.workspacePath);
-          for (const asset of Object.values(graph.assets)) {
-            if (asset.source.kind === "library") usage.set(asset.source.assetId, true);
-          }
-        } catch (cause) { onError(project, cause); }
-      }
-      for (const [id, asAsset] of usage) {
-        const association = associations.get(id) ?? { projects: [], hasAssetUsage: false };
-        association.projects.push({ id: project.id, name: project.name, type: project.type });
-        association.hasAssetUsage ||= asAsset;
-        associations.set(id, association);
-      }
-    }
-    return associations;
-  }
-
-  async referencesLibraryAsset(assetId: string): Promise<ProjectState[]> {
-    const references: ProjectState[] = [];
-    for (const project of this.#projects.values()) {
-      // A folder that is gone reads as using nothing, so its usage can't be known.
-      if (!(await exists(project.workspacePath))) throw new ProjectLibraryReferenceError(`Cannot verify Library references in ${project.name}: its folder is unavailable`);
-      const metadata = await readAssetMetadata(project.workspacePath);
-      let referenced = Object.values(metadata.libraryAssets).includes(assetId);
-      try {
-        referenced ||= await canvasReferencesAsset(project.workspacePath, assetId);
-      } catch (cause) {
-        throw new ProjectLibraryReferenceError(`Cannot verify canvas references in ${project.name}: ${cause instanceof Error ? cause.message : String(cause)}`);
-      }
-      if (project.type === "interactive-story" && await exists(path.join(project.workspacePath, PLAYABLE_GRAPH_FILE))) {
-        try {
-          const graph = await readNodeGraphForReferences(project.workspacePath);
-          referenced ||= Object.values(graph.assets).some((asset) => (
-            asset.source.kind === "library" && asset.source.assetId === assetId
-          ));
-        } catch (cause) {
-          throw new ProjectLibraryReferenceError(`Cannot verify Library references in ${project.name}: ${cause instanceof Error ? cause.message : String(cause)}`);
-        }
-      }
-      if (referenced) {
-        references.push(project);
-        continue;
-      }
-    }
-    return references;
-  }
-
   async setPublication(id: string, publication: PublicationState | undefined): Promise<void> {
     const project = this.#projects.get(id);
     if (!project) throw new Error(`Project not found: ${id}`);
@@ -1039,7 +1005,7 @@ export class ProjectManager {
     finally { if (this.#metadataWrites.get(id) === next) this.#metadataWrites.delete(id); }
   }
 
-  // compat: since beta.5.8, remove from beta.7 and 2026-12-14. Project defaults
+  // compat: since beta.5.8, remove from beta.7 and 2026-12-18. Project defaults
   // follow committed settings migration; task inputs and recovery IDs do not.
   #migrateMediaDefaults(metadata: ProjectMetadata): boolean {
     let changed = false;
@@ -1086,6 +1052,10 @@ export class ProjectManager {
     else delete project.mediaModelDefaults;
     if (metadata.publication) project.publication = metadata.publication;
     else delete project.publication;
+    if (metadata.origin) project.origin = metadata.origin;
+    else delete project.origin;
+    if (metadata.engagedAt) project.engagedAt = metadata.engagedAt;
+    else delete project.engagedAt;
     if (metadata.appearance) project.appearance = metadata.appearance;
     else delete project.appearance;
     if (listChanged) this.onListChange?.();
@@ -1213,6 +1183,8 @@ function projectState(
     preview: { status: runnable ? "stopped" : "waiting" },
     ...(metadata.publication ? { publication: metadata.publication } : {}),
     ...(metadata.appearance ? { appearance: metadata.appearance } : {}),
+    ...(metadata.origin ? { origin: metadata.origin } : {}),
+    ...(metadata.engagedAt ? { engagedAt: metadata.engagedAt } : {}),
   };
 }
 
@@ -1231,6 +1203,8 @@ export interface PreviewWorkspaceStatus {
   mode?: "script" | "static" | "command";
   runnable: boolean;
   error?: string;
+  /** `no-web-project`: the folder has no package.json, as an engine's project doesn't. */
+  issue?: NonNullable<ProjectState["preview"]["issue"]>;
 }
 
 /** Resolve the configured directory and inspect its preview script in one place. */
@@ -1248,24 +1222,33 @@ export async function resolvePreviewWorkspace(project: Pick<ProjectState, "works
 export async function previewWorkspaceStatus(workspacePath: string, startupScript = "dev"): Promise<PreviewWorkspaceStatus> {
   const script = normalizeStartupScript(startupScript) ?? "dev";
   const label = script === "dev" ? "dev script" : `${script} script`;
+  let text: string;
   try {
-    const packageJson = JSON.parse(await readFile(path.join(workspacePath, "package.json"), "utf8")) as {
-      scripts?: Record<string, unknown>;
-    };
-    const command = packageJson.scripts?.[script];
-    if (typeof command !== "string" || !command.trim()) {
-      return { runnable: false, error: `This folder has no ${label} that starts a preview server.` };
-    }
-    if (isNonServerDevCommand(command)) {
-      return {
-        runnable: false,
-        error: `This folder's ${label} runs a non-server task: ${command.trim()}`,
-      };
-    }
-    return { runnable: true };
-  } catch {
-    return { runnable: false, error: `This folder has no package.json ${label} that starts a preview server.` };
+    text = await readFile(path.join(workspacePath, "package.json"), "utf8");
+  } catch (cause) {
+    // Only a folder without one lacks a web project; one that can't be read says why.
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT")
+      return { runnable: false, error: `This folder has no package.json ${label} that starts a preview server.`, issue: "no-web-project" };
+    return { runnable: false, error: `This folder's package.json can't be read: ${cause instanceof Error ? cause.message : String(cause)}` };
   }
+  let packageJson: unknown;
+  try {
+    packageJson = JSON.parse(text);
+  } catch (cause) {
+    return { runnable: false, error: `This folder's package.json isn't valid JSON: ${cause instanceof Error ? cause.message : String(cause)}` };
+  }
+  const scripts = (packageJson as { scripts?: unknown } | null)?.scripts;
+  const command = scripts && typeof scripts === "object" ? (scripts as Record<string, unknown>)[script] : undefined;
+  if (typeof command !== "string" || !command.trim()) {
+    return { runnable: false, error: `This folder has no ${label} that starts a preview server.` };
+  }
+  if (isNonServerDevCommand(command)) {
+    return {
+      runnable: false,
+      error: `This folder's ${label} runs a non-server task: ${command.trim()}`,
+    };
+  }
+  return { runnable: true };
 }
 
 function isNonServerDevCommand(command: string): boolean {
@@ -1350,18 +1333,6 @@ function normalizePreviewPath(value: unknown): string | undefined {
   return `/${normalized.replace(/^\/+/, "")}`;
 }
 
-function projectRunSettings(project: ProjectState): ProjectRunSettings {
-  return {
-    ...previewSettings(project),
-    ...(project.type === "general" ? { webPreviewEnabled: project.webPreviewEnabled ?? false } : {}),
-    startupDirectory: project.startupDirectory ?? ".",
-    startupScript: project.startupScript ?? "dev",
-    ...(project.packageManager ? { packageManager: project.packageManager } : {}),
-    previewPath: project.previewPath ?? "/",
-    previewViewport: project.previewViewport ?? "fit",
-  };
-}
-
 /**
  * Where a project's settings are: in its folder's `.ohmygame/settings.json`,
  * waiting in `project.json` for a folder that can't take them yet, or unknown,
@@ -1387,9 +1358,11 @@ interface ProjectRecord {
   pluginType?: ProjectState["pluginType"];
   /** The settings, only while the folder can't take them. */
   settings?: ProjectSettings;
+  origin?: ProjectOrigin;
+  engagedAt?: string;
 }
 
-async function readProject(projectDirectory: string, id: string, fallbackUpdatedAt: string): Promise<{ metadata: ProjectMetadata; settings: SettingsSource; rewrite: boolean }> {
+async function readProject(projectDirectory: string, id: string, fallbackUpdatedAt: string, library?: LegacyLibrary): Promise<{ metadata: ProjectMetadata; settings: SettingsSource; rewrite: boolean }> {
   let parsed: { version?: unknown; [key: string]: unknown };
   try {
     parsed = JSON.parse(await readFile(path.join(projectDirectory, "project.json"), "utf8")) as { version?: unknown; [key: string]: unknown };
@@ -1399,16 +1372,18 @@ async function readProject(projectDirectory: string, id: string, fallbackUpdated
   }
   // compat: since beta.5.5, remove from beta.7 and 2026-12-06. project.json held the type, name and settings too.
   if (parsed?.version === 1) {
-    const { metadata } = parseMetadata(parsed, id, fallbackUpdatedAt);
-    const named = await readFolderType(metadata.workspacePath ?? path.join(projectDirectory, "workspace"));
+    const { metadata } = parseMetadata(storyAsWebGame(parsed), id, fallbackUpdatedAt);
+    const named = await readFolderType(metadata.workspacePath ?? path.join(projectDirectory, "workspace"), library);
     const typed = typeof named === "object" ? typeFromFile(named.type, projectSettingKind(metadata), metadata) : metadata;
     return { metadata: withType(metadata, typed), settings: "pending", rewrite: true };
   }
-  const record = parsed as Partial<ProjectRecord>;
+  const record = storyAsWebGame(parsed) as Partial<ProjectRecord>;
   if (record?.version !== 2 || record.id !== id || (record.workspacePath !== undefined && (typeof record.workspacePath !== "string" || !path.isAbsolute(record.workspacePath))) ||
     (record.type !== undefined && !isProjectType(record.type)) || (record.pluginType !== undefined && !validPluginType(record.pluginType)))
     throw new Error("Invalid project metadata");
   const workspacePath = record.workspacePath ?? path.join(projectDirectory, "workspace");
+  // Read first: reading moves an old Interactive Story's folder over, settings included.
+  const named = await readFolderType(workspacePath, library);
   const found = record.settings ?? await readFolderSettings(workspacePath);
   // A folder without settings starts over with the defaults; it is the folder's name that the person knows it by.
   const settings: SettingsSource = record.settings ? "pending" : typeof found === "object" ? "folder" : found === "missing" ? "pending" : "unknown";
@@ -1417,7 +1392,6 @@ async function readProject(projectDirectory: string, id: string, fallbackUpdated
   const known = { type: record.type ?? (typeof found === "object" ? found.kind : undefined) ?? "web-game", ...(record.pluginType ? { pluginType: record.pluginType } : {}) };
   // Settings that can't be read keep the kind the app last knew.
   const { kind = typeof found === "object" ? undefined : projectSettingKind(known), ...carried } = typeof found === "object" ? found : defaults as ProjectSettings;
-  const named = await readFolderType(workspacePath);
   const typed = typeof named === "object" ? typeFromFile(named.type, kind, known) : known;
   const { metadata, missing } = parseMetadata({
     ...carried,
@@ -1428,11 +1402,31 @@ async function readProject(projectDirectory: string, id: string, fallbackUpdated
     updatedAt: record.updatedAt,
     ...(record.workspacePath ? { workspacePath: record.workspacePath } : {}),
     ...(record.publication ? { publication: record.publication } : {}),
+    // An origin from a newer version is still from elsewhere; `writeProject` keeps what it says.
+    ...(isProjectOrigin(record.origin) ? { origin: record.origin } : record.origin !== undefined ? { origin: "opened" as const } : {}),
+    ...(validTime(record.engagedAt) ? { engagedAt: record.engagedAt } : {}),
   }, id, fallbackUpdatedAt);
   // The record learns the type the folder names, and a folder that names none gets it.
-  const retyped = record.type !== metadata.type || record.pluginType?.id !== metadata.pluginType?.id;
+  const retyped = parsed.type !== metadata.type || record.pluginType?.id !== metadata.pluginType?.id;
   const unnamed = named === "missing" && settings === "folder" && fileTypeOf(metadata) !== undefined;
   return { metadata, settings, rewrite: (missing && settings !== "unknown") || retyped || unnamed };
+}
+
+/**
+ * compat: since beta.5.12, remove from beta.7 and 2026-12-27. Interactive
+ * Stories became web games; a record of one is a web game's, rewritten as one
+ * when it loads (`readProjectFile` moves its folder over).
+ */
+function storyAsWebGame<T>(record: T): T {
+  return (record as { type?: unknown } | undefined)?.type === "interactive-story" ? { ...record, type: "web-game" } : record;
+}
+
+function isProjectOrigin(value: unknown): value is ProjectOrigin {
+  return value === "opened" || value === "imported";
+}
+
+function validTime(value: unknown): value is string {
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
 }
 
 function validPluginType(value: unknown): value is NonNullable<ProjectState["pluginType"]> {
@@ -1467,7 +1461,9 @@ function parseMetadata(value: unknown, id: string, fallbackUpdatedAt: string): L
     (parsed.workspacePath === undefined || (typeof parsed.workspacePath === "string" && path.isAbsolute(parsed.workspacePath))) &&
     (parsed.mediaModelDefaults === undefined || validMediaModelDefaults(parsed.mediaModelDefaults)) &&
     (parsed.publication === undefined || validPublication(parsed.publication)) &&
-    (parsed.appearance === undefined || parseProjectAppearance(parsed.appearance) !== undefined)
+    (parsed.appearance === undefined || parseProjectAppearance(parsed.appearance) !== undefined) &&
+    (parsed.origin === undefined || isProjectOrigin(parsed.origin)) &&
+    (parsed.engagedAt === undefined || validTime(parsed.engagedAt))
   ) {
     const updatedAt = typeof parsed.updatedAt === "string" && Number.isFinite(Date.parse(parsed.updatedAt))
       ? parsed.updatedAt
@@ -1500,6 +1496,8 @@ function parseMetadata(value: unknown, id: string, fallbackUpdatedAt: string): L
         ...(parsed.publication ? { publication: parsed.publication } : {}),
         ...(parsed.mediaModelDefaults ? { mediaModelDefaults: parsed.mediaModelDefaults } : {}),
         ...(appearance && Object.keys(appearance).length ? { appearance } : {}),
+        ...(parsed.origin ? { origin: parsed.origin } : {}),
+        ...(parsed.engagedAt ? { engagedAt: parsed.engagedAt } : {}),
       },
       missing: parsed.updatedAt !== updatedAt || parsed.type !== type || parsed.startupDirectory !== startupDirectory ||
         parsed.startupScript !== startupScript || parsed.packageManager !== packageManager ||
@@ -1529,6 +1527,8 @@ function metadataFor(project: ProjectState): ProjectMetadata {
     ...(project.workspaceLocation === "external" ? { workspacePath: project.workspacePath } : {}),
     ...(project.publication ? { publication: project.publication } : {}),
     ...(project.appearance ? { appearance: project.appearance } : {}),
+    ...(project.origin ? { origin: project.origin } : {}),
+    ...(project.engagedAt ? { engagedAt: project.engagedAt } : {}),
   };
 }
 
@@ -1559,6 +1559,10 @@ async function writeProject(projectDirectory: string, workspacePath: string, met
     type: metadata.type,
     ...(metadata.pluginType ? { pluginType: metadata.pluginType } : {}),
     ...(next === "pending" ? { settings: portable } : {}),
+    // Where a project came from never changes, so a value this version can't read stays as it is,
+    // and so does a first run it can't read until the person runs it again.
+    ...(metadata.origin ? { origin: original.value.origin !== undefined ? original.value.origin as ProjectOrigin : metadata.origin } : {}),
+    ...(metadata.engagedAt ? { engagedAt: metadata.engagedAt } : original.value.engagedAt !== undefined ? { engagedAt: original.value.engagedAt as string } : {}),
   }, original);
   return next;
 }
@@ -1570,7 +1574,6 @@ async function writeProject(projectDirectory: string, workspacePath: string, met
  */
 function fileTypeOf(project: Pick<ProjectMetadata, "type" | "pluginType">): string | undefined {
   if (project.pluginType) return project.pluginType.id;
-  if (project.type === "interactive-story") return project.type;
   return project.type === "general" || project.type === "web-game" || project.type === "asset-canvas" ? "general" : undefined;
 }
 
@@ -1581,7 +1584,6 @@ function fileTypeOf(project: Pick<ProjectMetadata, "type" | "pluginType">): stri
  * outside OhMyGame meanwhile.
  */
 function typeFromFile(fileType: string, kind: ProjectSettingKind | undefined, known?: Pick<ProjectMetadata, "type" | "pluginType">): Pick<ProjectMetadata, "type" | "pluginType"> {
-  if (fileType === "interactive-story") return { type: fileType };
   const plugin = projectTypePlugin(fileType);
   if (!plugin) return { type: kind ?? "general" };
   const alias = Object.entries(PLUGIN_PROJECT_KINDS).find(([, id]) => id === fileType)?.[0] as ProjectType | undefined;
@@ -1591,15 +1593,37 @@ function typeFromFile(fileType: string, kind: ProjectSettingKind | undefined, kn
   };
 }
 
+/**
+ * Whether a General project in this folder should start with the web
+ * preview on. It does, unless an engine's plugin recognizes the folder as its
+ * project (Unity, Unreal, Cocos) and it has no web project at its root, so the
+ * Game panel doesn't report a missing dev script.
+ */
+async function mayPreviewOnWeb(workspacePath: string, recognizesEngine?: (folder: string) => Promise<boolean>): Promise<boolean> {
+  const names = await readdir(workspacePath).catch(() => [] as string[]);
+  if (names.includes("package.json") || names.includes("index.html")) return true;
+  return !(await recognizesEngine?.(workspacePath).catch(() => false));
+}
+
 /** The type a folder's `ohmygame.json` names, or why there is none. */
-async function readFolderType(workspacePath: string): Promise<{ type: string } | "missing" | "unreadable"> {
-  try {
-    const read = await readProjectFile(workspacePath);
-    if (!read) return "missing";
-    return read.ok ? { type: read.file.type } : "unreadable";
-  } catch {
+async function readFolderType(workspacePath: string, library?: LegacyLibrary, expected?: string): Promise<{ type: string } | "missing" | "unreadable"> {
+  const read = await readProjectFile(workspacePath, true).catch(() => null);
+  if (read === undefined) return "missing";
+  if (!read?.ok) {
+    if (read?.legacyStory) throw new ProjectWorkspaceError(`Invalid Story project file: ${read.issues.join("; ")}`);
     return "unreadable";
   }
+  const type = read.file.type;
+  if (expected && type !== expected) throw new ProjectWorkspaceError(`The folder's ohmygame.json says it is ${type}`);
+  // compat: since beta.5.12, remove from beta.7 and 2026-12-27. ZIP import has its own lifetime.
+  if (read.legacyStory) {
+    try {
+      await migrateStoryProjectFile(workspacePath, library);
+    } catch (cause) {
+      throw new ProjectWorkspaceError(`Cannot migrate Story project: ${cause instanceof Error ? cause.message : String(cause)}`);
+    }
+  }
+  return { type };
 }
 
 /**
@@ -1608,12 +1632,14 @@ async function readFolderType(workspacePath: string): Promise<{ type: string } |
  * `ohmygame.json`, or a General project from before settings named its kind.
  */
 export async function projectFolderType(workspacePath: string): Promise<string | undefined> {
-  const named = await readFolderType(workspacePath);
-  if (typeof named !== "object") return undefined;
-  // The dialog offers a plugin's type that the app had as its own by the app's name.
-  const alias = Object.entries(PLUGIN_PROJECT_KINDS).find(([, id]) => id === named.type)?.[0];
+  // compat: since beta.5.12, remove from beta.7 and 2026-12-27. An Interactive Story opens as a web game; looking writes nothing.
+  const read = await readProjectFile(workspacePath, true).catch(() => undefined);
+  if (!read?.ok) return undefined;
+  if (read.legacyStory) return "web-game";
+  const type = read.file.type;
+  const alias = Object.entries(PLUGIN_PROJECT_KINDS).find(([, id]) => id === type)?.[0];
   if (alias) return alias;
-  if (named.type !== "general") return named.type;
+  if (type !== "general") return type;
   const found = await readFolderSettings(workspacePath);
   if (typeof found !== "object") return undefined;
   return found.kind === undefined ? "general" : found.kind === "web-game" || found.kind === "asset-canvas" ? found.kind : undefined;
@@ -1625,7 +1651,7 @@ export async function projectFolderType(workspacePath: string): Promise<string |
  */
 async function nameFolderType(workspacePath: string, metadata: ProjectMetadata): Promise<void> {
   const type = fileTypeOf(metadata);
-  if (!type || (await readFolderType(workspacePath)) !== "missing") return;
+  if (!type || await readProjectFile(workspacePath).catch(() => null) !== undefined) return;
   // Another writer may make it meanwhile; the update keeps what it wrote.
   await writeProjectFile(workspacePath, (file) => file, { type }).catch(() => {});
 }
@@ -1652,7 +1678,7 @@ async function writableProjectRecord(directory: string, id: string): Promise<{ t
 
 async function writeRecord(projectDirectory: string, record: ProjectRecord, original: { text?: string; value: Record<string, unknown> }): Promise<void> {
   const destination = path.join(projectDirectory, "project.json");
-  const known = ["version", "id", "nameSource", "updatedAt", "workspacePath", "publication", "type", "pluginType", "settings", ...PROJECT_SETTING_KEYS];
+  const known = ["version", "id", "nameSource", "updatedAt", "workspacePath", "publication", "type", "pluginType", "settings", "origin", "engagedAt", ...PROJECT_SETTING_KEYS];
   const retained = Object.fromEntries(Object.entries(original.value).filter(([key]) => !known.includes(key)));
   const current = await readFile(destination, "utf8").catch((cause: NodeJS.ErrnoException) => { if (cause.code === "ENOENT") return undefined; throw cause; });
   if (current !== original.text) throw settingsUnknown();
@@ -1773,23 +1799,6 @@ async function exists(target: string): Promise<boolean> {
   }
 }
 
-async function readNodeGraphForReferences(workspacePath: string): Promise<NodeGraph> {
-  const file = path.join(workspacePath, PLAYABLE_GRAPH_FILE);
-  let value: unknown;
-  try {
-    value = JSON.parse(await readFile(file, "utf8")) as unknown;
-  } catch (cause) {
-    if (cause instanceof SyntaxError) throw new Error("graph.json is not valid JSON.");
-    throw cause;
-  }
-  const validation = validateNodeGraph(value, { mode: "draft" });
-  if (!validation.ok) {
-    const issue = validation.issues[0]!;
-    throw new Error(`${issue.path}: ${issue.message}`);
-  }
-  return value as NodeGraph;
-}
-
 async function isDirectory(target: string): Promise<boolean> {
   try {
     return (await lstat(target)).isDirectory();
@@ -1807,12 +1816,19 @@ function pathContains(parent: string, child: string): boolean {
   return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
 }
 
-/** Creates `assets/<folder...>` one level at a time, refusing a symbolic link at any level. */
+/**
+ * Where OhMyGame keeps media it makes or copies in for a project, and other files
+ * the canvas imports, from the workspace, one name each.
+ */
+function mediaFolder(kind: "generated" | "imported" | "files"): string[] {
+  return [...PROJECT_MEDIA_DIRECTORY.split("/"), kind];
+}
+
+/** Creates `folder`, from the workspace, one level at a time, refusing a symbolic link at any level. */
 async function importDirectory(workspacePath: string, folder: readonly string[]): Promise<string> {
   if (!folder.every(validAssetName)) throw new ProjectAssetError("Invalid folder name", 400);
-  let directory = path.join(workspacePath, "assets");
+  let directory = workspacePath;
   await ensureDirectory(workspacePath);
-  await ensureDirectory(directory, true);
   for (const part of folder) {
     directory = path.join(directory, part);
     await ensureDirectory(directory, true);

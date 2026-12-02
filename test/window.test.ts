@@ -36,10 +36,14 @@ vi.mock("electron", () => ({
         on: vi.fn((channel: string, handler: (event: { senderFrame: unknown; returnValue?: unknown }) => void) => {
           this.ipcHandlers.set(channel, handler);
         }),
+        handle: vi.fn((channel: string, handler: (event: { senderFrame: unknown }, ...args: unknown[]) => unknown) => {
+          this.ipcInvokes.set(channel, handler);
+        }),
       },
     };
     readonly handlers = new Map<string, (...args: never[]) => void>();
     readonly ipcHandlers = new Map<string, (event: { senderFrame: unknown; returnValue?: unknown }) => void>();
+    readonly ipcInvokes = new Map<string, (event: { senderFrame: unknown }, ...args: unknown[]) => unknown>();
     readonly once = vi.fn();
     readonly loadURL = vi.fn(async () => {});
     readonly setAspectRatio = vi.fn();
@@ -56,7 +60,7 @@ vi.mock("electron", () => ({
   },
 }));
 
-import { createDesktopWindow, fitPlaytestContentSize, isValidPlaytestViewport } from "../src/desktop/window.js";
+import { createDesktopWindow, isValidPlaytestViewport } from "../src/desktop/window.js";
 import { gameSignInIssuer } from "../src/desktop/game-sign-in.js";
 
 beforeEach(() => {
@@ -243,6 +247,52 @@ describe("desktop window", () => {
     expect(closing.returnValue).toBeNull();
   });
 
+  it("keeps a page the Library embeds on its own site, once the window's own page names it", async () => {
+    await createDesktopWindow({ runtime: { url: "http://127.0.0.1:43110", token: "token" }, preloadPath: "/tmp/preload.cjs", rendererUrl: "http://127.0.0.1:43120" });
+    const window = electron.windows[0] as {
+      webContents: { mainFrame: { url: string } };
+      handlers: Map<string, (event: { isMainFrame: boolean; isSameDocument?: boolean; frame?: { url: string; frameTreeNodeId: number }; url: string; preventDefault(): void }) => void>;
+      ipcInvokes: Map<string, (event: { senderFrame: unknown }, ...args: unknown[]) => unknown>;
+    };
+    const allow = window.ipcInvokes.get("ohmygame:library-embed")!;
+    const navigate = window.handlers.get("will-frame-navigate")!;
+    const go = (from: string, to: string, isMainFrame = false) => {
+      const event = { isMainFrame, frame: { url: from, frameTreeNodeId: 1 }, url: to, preventDefault: vi.fn() };
+      navigate(event);
+      return event.preventDefault.mock.calls.length === 0;
+    };
+    // A frame that has `from` loaded starts going to `start`, and the server sends it to `to`.
+    const redirect = (from: string, start: string, to: string, frameTreeNodeId = 2) => {
+      const frame = { url: from, frameTreeNodeId };
+      window.handlers.get("did-start-navigation")!({ isMainFrame: false, isSameDocument: false, frame, url: start, preventDefault: vi.fn() });
+      const event = { isMainFrame: false, frame, url: to, preventDefault: vi.fn() };
+      window.handlers.get("will-redirect")!(event);
+      return event.preventDefault.mock.calls.length === 0;
+    };
+    const viewer = "https://sketchfab.com/models/abc/embed";
+
+    // Before it is named, a frame on that site goes where it likes, as other frames do.
+    expect(go(viewer, "https://elsewhere.example/")).toBe(true);
+    // Only the window's own page names one, and only an https page.
+    expect(() => allow({ senderFrame: { url: "http://127.0.0.1:43120/" } }, viewer)).toThrow();
+    expect(() => allow({ senderFrame: window.webContents.mainFrame }, "http://sketchfab.com/")).toThrow();
+    expect(() => allow({ senderFrame: window.webContents.mainFrame }, "https://user:pass@sketchfab.com/")).toThrow();
+    allow({ senderFrame: window.webContents.mainFrame }, viewer);
+
+    expect(go("about:blank", viewer)).toBe(true);
+    expect(go(viewer, "https://sketchfab.com/models/abc/embed?autostart=1")).toBe(true);
+    expect(go(viewer, "https://phishing.example/sign-in")).toBe(false);
+    expect(go(viewer, "javascript:alert(1)")).toBe(false);
+    expect(go("https://games.example/", "https://elsewhere.example/")).toBe(true);
+    expect(go(viewer, "https://elsewhere.example/", true)).toBe(true);
+
+    // A server redirect is held to the same site, on a frame's first load too.
+    expect(redirect("about:blank", viewer, "https://sketchfab.com/models/abc/embed?autostart=1")).toBe(true);
+    expect(redirect("about:blank", viewer, "https://phishing.example/sign-in")).toBe(false);
+    expect(redirect(viewer, "https://sketchfab.com/outbound?to=x", "https://phishing.example/sign-in")).toBe(false);
+    expect(redirect("about:blank", "https://games.example/", "https://elsewhere.example/")).toBe(true);
+  });
+
   it("mutes a hidden window, such as a thumbnail capture", async () => {
     const options = {
       runtime: { url: "http://127.0.0.1:43110", token: "token" },
@@ -398,15 +448,6 @@ describe("desktop window", () => {
     expect(electron.getDisplayNearestPoint).not.toHaveBeenCalled();
     expect(window.options.x).toBeUndefined();
     expect(window.options.y).toBeUndefined();
-  });
-
-  it.each([
-    ["landscape", { width: 1280, height: 720 }, { width: 1280, height: 720 }],
-    ["portrait", { width: 720, height: 1280 }, { width: 450, height: 800 }],
-    ["square", { width: 1080, height: 1080 }, { width: 800, height: 800 }],
-    ["custom", { width: 1000, height: 500 }, { width: 1280, height: 640 }],
-  ])("fits a %s playtest viewport within the initial window bounds", (_label, viewport, expected) => {
-    expect(fitPlaytestContentSize(viewport)).toEqual(expected);
   });
 
   it("validates playtest viewport dimensions", () => {

@@ -28,7 +28,7 @@ Not in scope, and why:
   hides progress, and bills two models for one task. It can be added later as
   another tool on the same server.
 - **A record of external calls in the app.** Generated files already appear in
-  the workspace, the Asset Library and the canvas; a conversation record would
+  the workspace and the canvas; a conversation record would
   change the conversation model for little gain.
 - **Claude Code and Codex plugin packages.** Settings shows the command that
   adds the server and the Skill folder to copy; packages would be a second
@@ -95,8 +95,9 @@ Daemon: ExternalMcpService
 
 ### Settings and files
 
-Settings → **MCP Server** has its own page, apart from Agents, which sets up
-the agents OhMyGame runs. Its **MCP Server** switch turns the feature on; **Connect** then shows the `mcp add` commands for Claude Code and
+Settings → **MCP Server** is marked **Legacy** and lets external agents use
+OhMyGame. To run an agent in the app, use [Settings → Agents](coding-agents.md).
+Turn on **MCP Server** and select **Connect** to see the `mcp add` commands for Claude Code and
 Codex, the launcher's command, arguments and environment variables for every
 other client, each as a field of its own as those clients ask for them (one
 shell line would need quoting that PowerShell, cmd and POSIX shells read
@@ -122,7 +123,8 @@ Files in `<dataDirectory>/external-mcp/`:
 
 - The token is random for each daemon launch and is never stored elsewhere.
   Turning the feature off, or the daemon closing, deletes `endpoint.json`,
-  ends every session, and refuses the old token.
+  ends every session, and refuses the old token. If the file cannot be
+  deleted, the sessions still end and the token is still refused.
 - The token only authorizes `/external-mcp`. The daemon's own token never
   leaves the desktop process, as described in the
   [trust boundary](runtime.md#trust-boundary).
@@ -163,7 +165,8 @@ Files in `<dataDirectory>/external-mcp/`:
   tool fails until the client selects another project; it never falls back
   to the working folder silently. Closing stdin ends the daemon session.
 - A 401 or 404 rejects a call before execution, so it can be retried after
-  reconnecting. After a lost or unreadable response, only read-only tools are
+  reconnecting. So does a refused connection: the daemon restarted on another
+  port, and the launcher waits for its new endpoint before retrying. After a lost or unreadable response, only read-only tools are
   retried. Generation, edits, playtesting and other mutating calls report that
   execution status is unknown; check the project before starting them again.
   This prevents a lost response from creating a second paid generation.
@@ -205,15 +208,37 @@ bound project does not have returns an error that says why.
 | --------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
 | `list_projects`, `open_project`, `get_project`                              | Project ID, name, type and workspace folder; `open_project` by ID or folder |
 | `get_job`, `wait_job`, `cancel_job`                                         | Generation jobs, see below                                                  |
+| `inspect_media_models` | Read the effective image, audio or video model and its capabilities. Pass `alternatives: true` or `search` to discover other connected models. For audio, pass the intended `kind`. |
 | `list_background_removal_models` | Read available processing models without submitting an image |
 | `generate_image`, `remove_image_background`, `generate_video`, `generate_3d_asset`, `animate_3d_asset` | Run as jobs                                                                 |
 | `generate_audio`                                                            | Run as jobs                                                                 |
 | `canvas_check`, `canvas_initialize`, `generate_canvas_media`                | `generate_canvas_media` runs as a job                                       |
 | `game_use`                                                                  | Needs the desktop app and a project with a game preview; opens a window     |
 | `browser_use` | Uses the selected project’s visible Browser panel in the desktop app; shared tabs remain open when the MCP session ends |
+| `panel_screenshot` | Captures one of the selected project’s plugin panels as the desktop app shows it; needs the project open there |
 | `web_fetch` | Reads HTTP(S) HTML or text without browser cookies or JavaScript |
-| `project_guide` | Read-only authoring contracts: `topic: "panels"` or `"scene-media"`; available in every project |
-| `playable_add_node`, `playable_check`                                       | Interactive Story projects only                                             |
+| `project_guide` | Read-only authoring contracts: `topic: "plugins"`; available in every project |
+| `fork_plugin` | Copies an installed plugin into the project's `.ohmygame/plugins/`, where the client edits it; recorded as a plugin change the app can undo |
+| `asset_search` | Read-only: the turned-on plugins' asset sources, offered only when one is on; see [runtime](runtime.md#assets-and-their-sources). A result is added from the project's Assets, since an outside agent has no conversation to ask the person in |
+
+OhMyGame and external agents can call `inspect_media_models` when they need
+the current model or its capabilities. It and generation choose the model the
+same way: the call's model override, then the project default, the global
+default, and the first connected model.
+For `generate_image`, an aspect ratio or a resolution alone is enough. The app
+fills in the other from the model and rejects unsupported dimensions before
+submitting, listing the supported ones. A model that sets its own dimensions,
+such as Codex Image, generates at its own size. `generate_audio` uses signed integer percentages for speed
+(`0` is normal, `8` is 8% faster) and accepts formats from the selected
+model's catalog. Saved canvas nodes use their own model and settings.
+
+When the selected model leaves out an option it doesn't take, such as `loop`
+or `pitch` for audio, or the dimensions for an image model that sets its own,
+the result says so in a `Not applied by the selected model:` line and lists
+the options in `ignored`. An argument a tool's schema doesn't name, such as
+`aspect_ratio` for `aspectRatio`, does not fail the call; the result adds an
+`Unrecognized arguments had no effect:` line and lists it in `unknownFields`.
+A failed call's error includes the same line.
 
 `game_use` lists every operation and input any runtime takes. A project's own
 tool accepts the subset its runtime supports: a story's player has no
@@ -225,7 +250,7 @@ Not offered: Pi's file and shell tools (`read`, `write`, `edit`, `bash`,
 and `update_plan`, since the client asks and plans itself; `install_plugin`,
 `web_search`, and the plugin `mcp` passthrough.
 
-Generated files are saved in the project workspace and its Asset Library.
+Generated files are saved in the project workspace.
 Results name each file's workspace-relative path; the agent reads it with its
 own tools. Files the agent edits with its own tools bypass OhMyGame
 checkpoints and cannot be undone from the app. A session's playtest windows

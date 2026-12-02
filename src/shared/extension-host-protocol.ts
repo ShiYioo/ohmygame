@@ -3,6 +3,7 @@
 // serializable data: no daemon objects, no Node handles.
 import type { PluginSessionRequest, PluginSessions } from "./plugin-sessions.js";
 import type { PluginHook } from "./plugin-hooks.js";
+import type { PluginModelInfo, PluginModelRequest, PluginModelResult } from "./plugin-models.js";
 
 import type { GameRecordingSaved } from "./game-recording.js";
 import type {
@@ -14,8 +15,8 @@ import type {
   PlaytestViewport,
 } from "./playtest.js";
 
-/** 4: project hosts can request the desktop Browser API. */
-export const EXTENSION_HOST_PROTOCOL_VERSION = 4;
+/** 5: a project host can start and stop native engine sessions. */
+export const EXTENSION_HOST_PROTOCOL_VERSION = 5;
 
 /** Results larger than this, serialized, fail instead of being sent. */
 export const HOST_RESULT_MAX_BYTES = 8 * 1024 * 1024;
@@ -43,8 +44,15 @@ export interface ExtensionHostPlugin {
   /** Events the manifest's `contributes.hooks` lists, the only ones the entry may register. */
   hooks: string[];
   sessions?: boolean;
+  /** Whether the manifest asks for `models`; only then has its context `models`. */
+  models?: boolean;
+  /** Whether the manifest has panels; only then has a project's context `panels`. */
+  panels?: boolean;
   configuration?: PluginConfigurationValues;
 }
+
+/** A plugin's `context.models` asking the daemon. */
+export type PluginModelsHostRequest = { operation: "list" } | { operation: "complete"; request: unknown };
 
 export type HostCallKind = "tool" | "command" | "projectType" | "hook";
 
@@ -91,14 +99,42 @@ export interface GameUseHookResults {
  * serves. `session` is one its `open` returned.
  */
 export type PluginGameRequest =
-  | { operation: "open"; viewport?: PlaytestViewport }
-  | { operation: "inspect" | "capture" | "recordStart" | "recordStop" | "close"; session: string }
+  | { operation: "open"; viewport?: PlaytestViewport; path?: string; networkControl?: boolean }
+  | { operation: "inspect" | "capture" | "recordStart" | "recordStop" | "close" | "reload"; session: string }
   | { operation: "act"; session: string; actions: PlaytestAction[] }
+  | { operation: "actTogether"; players: { session: string; actions: PlaytestAction[] }[] }
+  | { operation: "network"; session: string; online: boolean }
   | { operation: "captureFrame"; session: string; frame: number };
 
-export type PluginBrowserRequest = { operation: "open"; url: string };
+/**
+ * Native code showing something in the project's window: a page in its
+ * Browser panel, or one of the plugin's own panels with the `state` its page
+ * hears (API 2.35.0).
+ */
+export type PluginBrowserRequest = { operation: "open"; url: string } | { operation: "panel"; panel: string; state?: unknown };
+
+export interface NativeEngineStart {
+  executable: string;
+  args: string[];
+  cwd?: string;
+  label?: string;
+}
+
+export interface NativeEngineSession {
+  stop(): Promise<void>;
+}
+
+export function validEngineStart(value: unknown): value is NativeEngineStart {
+  const text = (s: unknown) => typeof s === "string" && s.length <= 4096 && !s.includes("\0");
+  const options = value as Partial<NativeEngineStart> | null;
+  return !!options && text(options.executable) && !!options.executable?.trim() &&
+    Array.isArray(options.args) && options.args.length <= 64 && options.args.every(text) &&
+    (options.cwd === undefined || text(options.cwd)) &&
+    (options.label === undefined || (text(options.label) && options.label.length <= 120));
+}
 
 export type HostRequest =
+  | { type: "engine-reply"; id: number; error?: string }
   | { type: "activate"; id: number; plugin: ExtensionHostPlugin }
   | {
       type: "invoke";
@@ -117,7 +153,7 @@ export type HostRequest =
   /** Deactivate everything, then exit. */
   | { type: "shutdown"; id: number }
   /** The answer to the host's `game` message with this `id`. */
-  | { type: "game-reply" | "sessions-reply" | "browser-reply"; id: number; value?: unknown; error?: string };
+  | { type: "game-reply" | "sessions-reply" | "browser-reply" | "models-reply"; id: number; value?: unknown; error?: string };
 
 export interface HostStats {
   rss: number;
@@ -126,6 +162,8 @@ export interface HostStats {
 }
 
 export type HostMessage =
+  | { type: "engine-start"; id: number; plugin: string; options: NativeEngineStart }
+  | { type: "engine-stop"; id: number; plugin: string; session: number }
   | { type: "ready"; protocol: number }
   | { type: "result"; id: number; value: unknown }
   | { type: "error"; id: number; message: string; cancelled?: boolean }
@@ -145,7 +183,8 @@ export type HostMessage =
    */
   | { type: "game"; id: number; plugin: string; request: PluginGameRequest }
   /** The plugin gave up on its `game` request with this `id`. */
-  | { type: "game-cancel" | "sessions-cancel" | "browser-cancel"; id: number }
+  | { type: "game-cancel" | "sessions-cancel" | "browser-cancel" | "models-cancel"; id: number }
+  | { type: "models"; id: number; plugin: string; request: PluginModelsHostRequest }
   | { type: "browser"; id: number; plugin: string; request: PluginBrowserRequest }
   | { type: "sessions"; id: number; plugin: string; request: PluginSessionRequest }
   /** A line a plugin's code printed while it ran, through `console`. */
@@ -191,6 +230,7 @@ export interface Disposable {
 }
 
 export interface PluginContext {
+  nativeSessions?: { start(options: NativeEngineStart): Promise<NativeEngineSession> };
   pluginId: string;
   version: string;
   /** The project this host serves; undefined in the app host. */
@@ -232,8 +272,27 @@ export interface PluginContext {
   browser?: {
     open(url: string): Promise<void>;
   };
+  /**
+   * Shows one of the plugin's own panels in the project's open windows, with
+   * a `state` its page hears (`host.opened`, or the `open` event): JSON of at
+   * most 16,000 characters, such as where to go. API 2.35.0; absent in the app
+   * host and for a plugin without panels. Fails when the project isn't open.
+   */
+  panels?: {
+    open(panel: string, options?: { state?: unknown }): Promise<void>;
+  };
   /** App-wide, explicitly granted access; absent in project hosts. */
   sessions?: PluginSessions;
+  /**
+   * The language models the person set up, when the manifest asks for the
+   * `models` capability (API 2.35.0). Each request counts toward their usage
+   * and is written in the plugin's log; a plugin has at most 3 running and
+   * 30 a minute, its pages' included.
+   */
+  models?: {
+    list(): Promise<PluginModelInfo[]>;
+    complete(request: PluginModelRequest, options?: { signal?: AbortSignal }): Promise<PluginModelResult>;
+  };
   /** Activation snapshot. Persistent plugins restart when configuration changes. */
   configuration: Readonly<PluginConfigurationValues>;
 }
@@ -250,7 +309,21 @@ export interface PluginGameCallOptions {
  * same limits as the agent's. A plugin can't play the game it runs itself.
  */
 export interface PluginGame {
-  open(options?: PluginGameCallOptions & { viewport?: PlaytestViewport }): Promise<PluginGameSession>;
+  /**
+   * Web games, API 2.37.0: `path` opens a path, query or hash within the
+   * game's preview, as `game_use`'s does; with `networkControl` the
+   * session's network can be cut and restored with `setOnline`.
+   */
+  open(options?: PluginGameCallOptions & { viewport?: PlaytestViewport; path?: string; networkControl?: boolean }): Promise<PluginGameSession>;
+  /**
+   * Plays several of the plugin's sessions at once (API 2.37.0), each with
+   * its own actions, as `game_use`'s `actTogether` does; one snapshot per
+   * player, in order.
+   */
+  actTogether(
+    players: { session: PluginGameSession; actions: PlaytestAction[] }[],
+    options?: PluginGameCallOptions,
+  ): Promise<(GameUseSnapshot | PlaytestSnapshot)[]>;
 }
 
 /** One game session; its requests run one at a time. */
@@ -264,9 +337,16 @@ export interface PluginGameSession {
   act(actions: PlaytestAction[], options?: PluginGameCallOptions): Promise<GameUseSnapshot | PlaytestSnapshot>;
   capture(options?: PluginGameCallOptions): Promise<PlaytestCapture>;
   captureFrame(frame: number, options?: PluginGameCallOptions): Promise<PlaytestCapture>;
-  /** Records at most 60 seconds into the Library, named for the plugin. */
+  /** Records at most 60 seconds into the project's media. */
   recordStart(options?: PluginGameCallOptions): Promise<{ maxSeconds: number }>;
   recordStop(options?: PluginGameCallOptions): Promise<GameRecordingSaved>;
+  /** Web games (API 2.37.0): reloads the page as a player refreshing it, keeping its storage. */
+  reload(options?: PluginGameCallOptions): Promise<GameUseSnapshot | PlaytestSnapshot>;
+  /**
+   * Web games opened with `networkControl` (API 2.37.0): off line ends every
+   * connection the page has open and refuses new ones until it is on line again.
+   */
+  setOnline(online: boolean, options?: PluginGameCallOptions): Promise<GameUseSnapshot | PlaytestSnapshot>;
   close(options?: PluginGameCallOptions): Promise<void>;
 }
 
@@ -287,6 +367,10 @@ export function isHostMessage(value: unknown): value is HostMessage {
     return typeof message.plugin === "string" && typeof message.text === "string" && (message.level === "info" || message.level === "warn" || message.level === "error");
   if (typeof message.id !== "number") return false;
   switch (message.type) {
+    case "engine-start":
+      return typeof message.plugin === "string" && validEngineStart(message.options);
+    case "engine-stop":
+      return typeof message.plugin === "string" && typeof message.session === "number";
     case "result":
       return true;
     case "error":
@@ -310,9 +394,16 @@ export function isHostMessage(value: unknown): value is HostMessage {
       return typeof message.plugin === "string" && typeof request === "object" && request !== null && typeof request.operation === "string";
     }
     case "browser": {
-      const request = message.request as Partial<PluginBrowserRequest> | null;
-      return typeof message.plugin === "string" && request?.operation === "open" && typeof request.url === "string";
+      const request = message.request as Record<string, unknown> | null;
+      return typeof message.plugin === "string" && (
+        (request?.operation === "open" && typeof request.url === "string") ||
+        (request?.operation === "panel" && typeof request.panel === "string"));
     }
+    case "models": {
+      const request = message.request as Partial<PluginModelsHostRequest> | null;
+      return typeof message.plugin === "string" && (request?.operation === "list" || request?.operation === "complete");
+    }
+    case "models-cancel":
     case "browser-cancel":
     case "sessions-cancel":
     case "game-cancel":

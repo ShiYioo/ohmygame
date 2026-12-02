@@ -14,7 +14,7 @@ import { PLUGIN_HOST_API_VERSION } from "../../../src/shared/plugin-manifest.js"
 const USAGE = `Usage: ohmygame-plugin <command> [folder]
 
 Commands:
-  check [folder]   Checks what npm would publish from the folder
+  check [folder]   Checks the files a release would include from the folder
   pack [folder]    Packs the folder with npm, checks the package and keeps
                    the .tgz only when it has no errors
 
@@ -61,7 +61,7 @@ async function pack(folder: string, destination: string): Promise<number> {
   try {
     const archive = npmPack(folder, work);
     const root = await unpackPlugin(archive, work, { published: true, error: (reason) => new Error(`npm's package can't be unpacked (${reason})`) });
-    const errors = report(await checkPlugin(root, options));
+    const errors = report(await checkPlugin(root, { ...options, packing: true }));
     if (errors) {
       console.error(`Not packed: fix the errors, then pack again.`);
       return 1;

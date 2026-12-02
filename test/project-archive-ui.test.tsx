@@ -5,12 +5,12 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProjectState } from "../src/shared/contracts.js";
 
-const exportProject = vi.fn<(projectId: string) => Promise<Blob>>();
+const saveProjectDownload = vi.fn<(kind: "project" | "web", projectId: string, fileName: string) => Promise<boolean>>();
 const importProject = vi.fn<(file: File) => Promise<ProjectState>>();
 const listProjects = vi.fn<() => Promise<ProjectState[]>>();
 vi.doMock(path.resolve("src/renderer/api.ts"), async (original) => ({
   ...(await original<typeof import("../src/renderer/api.js")>()),
-  exportProject,
+  saveProjectDownload,
   importProject,
   listProjects,
   streamProjectActivity: async () => undefined,
@@ -42,25 +42,16 @@ const actions = {
 
 let root: ReturnType<typeof createRoot>;
 let container: HTMLDivElement;
-let downloads: string[];
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  exportProject.mockReset();
+  saveProjectDownload.mockReset();
   importProject.mockReset();
   listProjects.mockReset().mockResolvedValue([]);
   updateRuntimeConnection({
     status: "ready",
     generation: runtimeConnection().generation + 1,
     recovered: false,
-  });
-  downloads = [];
-  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:archive");
-  vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
-    this: HTMLAnchorElement,
-  ) {
-    downloads.push(this.download);
   });
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -92,17 +83,16 @@ function menuItem(label: string): HTMLButtonElement {
 }
 
 describe("project card export", () => {
-  it("downloads the project archive under the project's name", async () => {
-    exportProject.mockResolvedValue(new Blob(["zip"]));
+  it("saves the project archive under the project's name", async () => {
+    saveProjectDownload.mockResolvedValue(true);
     await openMenu();
     await act(async () => menuItem("Export project").click());
-    expect(exportProject).toHaveBeenCalledWith("project-1");
-    expect(downloads).toEqual(["Moon Garden.zip"]);
+    expect(saveProjectDownload).toHaveBeenCalledWith("project", "project-1", "Moon Garden.zip");
     expect(document.querySelector('[role="menu"]')).toBeNull();
   });
 
   it("shows why an export failed", async () => {
-    exportProject.mockRejectedValue(
+    saveProjectDownload.mockRejectedValue(
       new Error("Wait for the agent to finish before exporting"),
     );
     await openMenu();
@@ -110,7 +100,6 @@ describe("project card export", () => {
     expect(document.querySelector('[role="alert"]')?.textContent).toBe(
       "Wait for the agent to finish before exporting",
     );
-    expect(downloads).toEqual([]);
   });
 });
 
@@ -139,7 +128,7 @@ describe("project import", () => {
     return [
       ...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
     ].find((item) =>
-      ["Import project ZIP…", "Importing…"].includes(
+      ["Import ZIP", "Importing…"].includes(
         item.querySelector(".ui-menu-label")?.firstChild?.textContent ?? "",
       ),
     );
@@ -182,7 +171,7 @@ describe("project import", () => {
   it("imports a chosen archive and shows the new project", async () => {
     const input = await renderPage();
     expect((await importItem())?.textContent).toContain(
-      "Import project ZIP…",
+      "Import ZIP",
     );
     importProject.mockImplementation(async () => {
       listProjects.mockResolvedValue([project]);
@@ -210,7 +199,7 @@ describe("project import", () => {
     await drag("dragenter", [file], child);
     await drag("dragleave", [file], child);
     expect(container.querySelector('[role="status"]')?.textContent).toBe(
-      "Drop a project ZIP here to import",
+      "Drop a folder or ZIP to import it",
     );
     const over = await drag("dragover", [file]);
     expect(over.defaultPrevented).toBe(true);
@@ -244,20 +233,38 @@ describe("project import", () => {
   });
 
   it.each([
-    ["a non-ZIP file", [new File(["image"], "cover.png")], false],
-    [
-      "several ZIPs",
-      [new File(["zip"], "one.zip"), new File(["zip"], "two.zip")],
-      false,
-    ],
-    ["a folder named like a ZIP", [new File([], "folder.zip")], true],
-  ])("rejects a drop containing %s", async (_label, files, directory) => {
+    ["a file that is no ZIP", [new File(["image"], "cover.png")]],
+    ["several ZIPs", [new File(["zip"], "one.zip"), new File(["zip"], "two.zip")]],
+  ])("rejects a drop of %s", async (_label, files) => {
     await renderPage();
-    await drag("drop", files, undefined, directory);
+    await drag("drop", files);
     expect(importProject).not.toHaveBeenCalled();
     expect(container.querySelector('[role="alert"]')?.textContent).toBe(
-      "Choose one ZIP project archive",
+      "Drop one folder or ZIP file",
     );
+  });
+
+  it("opens a dropped folder as Import folder does: its project, or a new one there", async () => {
+    const opened: string[] = [];
+    const pathForFile = vi.fn((file: File) => `/work/${file.name}`);
+    listProjects.mockResolvedValue([{ ...project, workspacePath: "/work/moon.zip" }]);
+    await act(async () => root.render(<ProjectsPage onNavigate={() => {}} onOpenProject={(id) => opened.push(id)} onFiltersChange={() => {}} />));
+    // Without the desktop app there is no path to a dropped folder.
+    await drag("drop", [new File([], "moon.zip")], undefined, true);
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("Drop folders in the OhMyGame desktop app");
+    vi.stubGlobal("ohMyGameDesktop", { pathForFile });
+    // What the new-project dialog reads about the folder.
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(
+      url.includes("/project-types") ? [] : url.includes("/composer/capabilities") ? { plugins: [] } : {},
+    )));
+    // A folder named like a ZIP is still a folder, here one a project uses.
+    await drag("drop", [new File([], "moon.zip")], undefined, true);
+    expect(opened).toEqual([project.id]);
+    expect(importProject).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    await drag("drop", [new File([], "Platformer")], undefined, true);
+    expect(pathForFile).toHaveBeenCalledTimes(2);
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("/work/Platformer");
   });
 
   it("blocks further drops and file choices until an import finishes", async () => {
@@ -321,7 +328,7 @@ describe("project import", () => {
 
       expect(importProject).not.toHaveBeenCalled();
       expect(container.querySelector(".projects-notice")?.textContent).toBe(
-        "Choose a project archive up to 10 GB",
+        "ZIP files can be up to 10 GB",
       );
     },
   );

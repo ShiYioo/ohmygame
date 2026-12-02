@@ -1,11 +1,18 @@
-import { isValidElement, memo, useMemo, useRef, useState, type ReactNode } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import { createContext, isValidElement, memo, useContext, useEffect, useRef, useState, type ComponentPropsWithoutRef, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
+import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { isBrowserUrl } from "../shared/browser.js";
-import { Box, Check, Copy, Globe2, FileCode2, FileText, Film, Image, Music2, type IconComponent } from "./icons.js";
+import { mediaFileInfo } from "../shared/media-files.js";
+import { Box, Check, Copy, ExternalLink, FolderOpen, Globe2, FileCode2, FileText, Film, Image, Music2, TriangleAlert, type IconComponent } from "./icons.js";
 import { t } from "./i18n.js";
+import { ContextMenu, useAnchoredPosition, type MenuEntry } from "./ui/index.js";
+import { useWorkspaceAssetUrl, useWorkspaceImagePreview } from "./use-workspace-asset-url.js";
+import { ImagePreviewProvider } from "./image-preview.js";
 
 export type WorkspaceFileIconKind = "code" | "text" | "image" | "video" | "audio" | "model" | "file";
+
+const WINDOWS_DRIVE_PATH = /^[a-z]:(?:[/\\]|%5c)/i;
 
 const FILE_ICON_COMPONENTS: Record<WorkspaceFileIconKind, IconComponent> = {
   code: FileCode2,
@@ -26,49 +33,254 @@ const FILE_ICON_EXTENSIONS: Record<Exclude<WorkspaceFileIconKind, "file">, Reado
   model: new Set(["blend", "dae", "fbx", "glb", "gltf", "obj", "stl"]),
 };
 
-export const MarkdownContent = memo(function MarkdownContent({ text, className = "", workspacePath, baseDir, onOpenWorkspaceFile, onOpenInBrowser, renderImage }: {
-  text: string;
-  className?: string;
+interface MarkdownOptions {
+  /** Loads project images and enables previews for workspace links. */
+  projectId?: string;
   workspacePath?: string;
   baseDir?: string;
+  imageRevision?: number;
   onOpenWorkspaceFile?: (path: string) => void;
   onOpenInBrowser?: (url: string) => void;
   renderImage?: (src: string | undefined, alt: string | undefined) => ReactNode;
-}) {
-  // Stable component types keep loaded images mounted when only Markdown text changes.
-  const components = useMemo<Components>(() => ({
-    ...(renderImage ? { img: ({ src, alt }: { src?: string; alt?: string }) => renderImage(src, alt) } : {}),
-    a: ({ href, children }) => {
-      const filePath = onOpenWorkspaceFile ? workspaceLinkPath(href, workspacePath, baseDir) : undefined;
-      if (filePath) {
-        const iconKind = workspaceFileIconKind(filePath);
-        const FileIcon = FILE_ICON_COMPONENTS[iconKind];
-        return <a className="workspace-file-link" data-file-kind={iconKind} href={href} title={t("markdown.openInCode", { path: filePath })} onClick={(event) => {
-          event.preventDefault();
-          onOpenWorkspaceFile?.(filePath);
-        }}><FileIcon size={13} aria-hidden="true" />{children}</a>;
-      }
-      const link = <a href={href} target="_blank" rel="noreferrer">{children}</a>;
-      if (!onOpenInBrowser || !href || !isBrowserUrl(href)) return link;
-      const label = t("markdown.openInBrowserPanel");
-      return <span className="markdown-browser-link">
-        {link}
-        <button type="button" aria-label={label} title={label} onClick={() => onOpenInBrowser(href)}>
-          <Globe2 size={13} aria-hidden="true" />
-        </button>
-      </span>;
-    },
-    pre: MarkdownCodeBlock,
-  }), [workspacePath, baseDir, onOpenWorkspaceFile, onOpenInBrowser, renderImage]);
+}
 
+const MarkdownContext = createContext<MarkdownOptions>({});
+const MARKDOWN_COMPONENTS: Components = {
+  img: MarkdownImage,
+  a: MarkdownLink,
+  pre: MarkdownCodeBlock,
+};
+
+function MarkdownImage({ node: _node, ...props }: ComponentPropsWithoutRef<"img"> & ExtraProps) {
+  const { renderImage, projectId, workspacePath, baseDir, imageRevision } = useContext(MarkdownContext);
+  if (renderImage) return renderImage(props.src, props.alt);
+  if (projectId || baseDir !== undefined) {
+    return <WorkspaceMarkdownImage projectId={projectId} workspacePath={workspacePath} baseDir={baseDir} revision={imageRevision} src={props.src} alt={props.alt} title={props.title} />;
+  }
+  return <img {...props} />;
+}
+
+function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
+  const { workspacePath, baseDir, projectId, onOpenWorkspaceFile, onOpenInBrowser } = useContext(MarkdownContext);
+  const target = markdownLinkTarget(href, { workspacePath, baseDir, files: Boolean(onOpenWorkspaceFile) });
+  if (target.kind === "file")
+    return <WorkspaceFileLink href={href!} path={target.path} projectId={projectId} workspacePath={workspacePath} onOpen={onOpenWorkspaceFile!}>{children}</WorkspaceFileLink>;
+  if (target.kind === "web") return <WebLink url={target.url} onOpenInBrowser={onOpenInBrowser}>{children}</WebLink>;
+  if (target.kind === "anchor") return <a href={href}>{children}</a>;
+  return <UnresolvedLink href={href}>{children}</UnresolvedLink>;
+}
+
+export const MarkdownContent = memo(function MarkdownContent({ text, className = "", ...options }: MarkdownOptions & { text: string; className?: string }) {
+  const transformUrl: UrlTransform = (url, key, { tagName }) => {
+    // Let the workspace renderers resolve drive paths that Markdown treats as URL schemes.
+    if (options.workspacePath && WINDOWS_DRIVE_PATH.test(url)) {
+      if (tagName === "a" && key === "href" && options.onOpenWorkspaceFile) return url;
+      if (tagName === "img" && key === "src" && options.projectId && !options.renderImage) return url;
+    }
+    return defaultUrlTransform(url);
+  };
   return (
-    <div className={`markdown-content${className ? ` ${className}` : ""}`}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-        {text}
-      </ReactMarkdown>
-    </div>
+    <MarkdownContext.Provider value={options}>
+      <ImagePreviewProvider>
+        <div className={`markdown-content${className ? ` ${className}` : ""}`}>
+          <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS} urlTransform={transformUrl}>
+            {text}
+          </ReactMarkdown>
+        </div>
+      </ImagePreviewProvider>
+    </MarkdownContext.Provider>
   );
 });
+
+function WorkspaceMarkdownImage({ projectId, workspacePath, revision, baseDir = "", src, alt, title }: {
+  projectId?: string;
+  /** Lets an absolute path inside the project, as agents often write, load too. */
+  workspacePath?: string;
+  revision?: number;
+  baseDir?: string;
+  src?: string;
+  alt?: string;
+  title?: string;
+}) {
+  const path = workspaceLinkPath(src, workspacePath, baseDir);
+  const imageProject = path && mediaFileInfo(path)?.mediaType === "image" ? projectId : undefined;
+  const { url } = useWorkspaceImagePreview(imageProject, path ?? "", revision);
+  const external = src && /^(?:https?:|\/\/)/i.test(src) ? src : undefined;
+  const resolved = url ?? external;
+  return resolved ? <img src={resolved} alt={alt ?? ""} title={title} loading="lazy" />
+    : <span className="workspace-markdown-image-fallback">{alt}</span>;
+}
+
+export type MarkdownLinkTarget =
+  | { kind: "file"; path: string }
+  | { kind: "web"; url: string }
+  | { kind: "anchor" }
+  | { kind: "unresolved" };
+
+/**
+ * Where a Markdown link goes: a project file (when the caller can open one), a
+ * web page or email address, a heading on the same page, or nowhere the app
+ * can follow, which is then shown as text rather than as a dead link.
+ */
+export function markdownLinkTarget(href: string | undefined, { workspacePath, baseDir, files }: { workspacePath?: string; baseDir?: string; files: boolean }): MarkdownLinkTarget {
+  if (!href) return { kind: "unresolved" };
+  if (href.startsWith("#")) return { kind: "anchor" };
+  const path = files ? workspaceLinkPath(href, workspacePath, baseDir) : undefined;
+  if (path) return { kind: "file", path };
+  return isWebLink(href) ? { kind: "web", url: href } : { kind: "unresolved" };
+}
+
+function isWebLink(href: string): boolean {
+  if (isBrowserUrl(href)) return true;
+  try {
+    return new URL(href).protocol === "mailto:";
+  } catch {
+    return false;
+  }
+}
+
+function copyText(text: string): void {
+  void navigator.clipboard?.writeText(text).catch(() => undefined);
+}
+
+/** Opens a web or email link the way clicking it does: the desktop app sends it to the system. */
+function openWebLink(url: string): void {
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+function WebLink({ url, onOpenInBrowser, children }: { url: string; onOpenInBrowser?: (url: string) => void; children?: ReactNode }) {
+  const email = url.toLowerCase().startsWith("mailto:");
+  const inPanel = onOpenInBrowser && isBrowserUrl(url) ? onOpenInBrowser : undefined;
+  const items: MenuEntry[] = [
+    ...(inPanel ? [{ label: t("markdown.openInBrowserPanel"), icon: <Globe2 size="sm" />, onSelect: () => inPanel(url) }] : []),
+    { label: t(email ? "markdown.openInMailApp" : "markdown.openInSystemBrowser"), icon: <ExternalLink size="sm" />, onSelect: () => openWebLink(url) },
+    "separator",
+    email
+      ? { label: t("markdown.copyEmail"), icon: <Copy size="sm" />, onSelect: () => copyText(decodeEmail(url)) }
+      : { label: t("markdown.copyLink"), icon: <Copy size="sm" />, onSelect: () => copyText(url) },
+    { label: t("markdown.copyLinkText"), onSelect: () => copyText(nodeText(children)) },
+  ];
+  const link = <a href={url} target="_blank" rel="noreferrer" title={email ? decodeEmail(url) : url}>{children}</a>;
+  return <ContextMenu inline items={items}>
+    {inPanel ? <span className="markdown-browser-link">
+      {link}
+      <button type="button" aria-label={t("markdown.openInBrowserPanel")} title={t("markdown.openInBrowserPanel")} onClick={() => inPanel(url)}>
+        <Globe2 size="sm" aria-hidden="true" />
+      </button>
+    </span> : link}
+  </ContextMenu>;
+}
+
+function decodeEmail(url: string): string {
+  const address = url.slice("mailto:".length).split("?", 1)[0];
+  try {
+    return decodeURIComponent(address);
+  } catch {
+    return address;
+  }
+}
+
+/** A link the app cannot follow reads as text, and still says where it pointed. */
+function UnresolvedLink({ href, children }: { href?: string; children?: ReactNode }) {
+  const items: MenuEntry[] = [
+    ...(href ? [{ label: t("markdown.copyLink"), icon: <Copy size="sm" />, onSelect: () => copyText(href) }] : []),
+    { label: t("markdown.copyLinkText"), onSelect: () => copyText(nodeText(children)) },
+  ];
+  return <ContextMenu inline items={items}>
+    <span className="markdown-unresolved-link" title={href ? t("markdown.cannotOpenLink", { href }) : undefined}>{children}</span>
+  </ContextMenu>;
+}
+
+// A preview waits a moment, so moving across a message does not flash cards.
+const FILE_PREVIEW_DELAY = 350;
+
+function WorkspaceFileLink({ href, path, projectId, workspacePath, onOpen, children }: {
+  href: string;
+  path: string;
+  projectId?: string;
+  workspacePath?: string;
+  onOpen: (path: string) => void;
+  children?: ReactNode;
+}) {
+  const anchor = useRef<HTMLAnchorElement>(null);
+  const timer = useRef<number>(undefined);
+  const [preview, setPreview] = useState(false);
+  const iconKind = workspaceFileIconKind(path);
+  const FileIcon = FILE_ICON_COMPONENTS[iconKind];
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const show = (delay: number) => {
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setPreview(true), delay);
+  };
+  const hide = () => {
+    window.clearTimeout(timer.current);
+    setPreview(false);
+  };
+  const desktop = typeof window !== "undefined" ? window.ohMyGameDesktop : undefined;
+  const openWith = desktop?.openProjectFile && projectId
+    ? (mode: "default" | "reveal") => void desktop.openProjectFile(projectId, path, mode).catch(() => undefined)
+    : undefined;
+  const absolutePath = workspacePath ? joinWorkspacePath(workspacePath, path) : undefined;
+  const items: MenuEntry[] = [
+    { label: t("markdown.openFile"), icon: <FileIcon size={14} />, onSelect: () => onOpen(path) },
+    ...(openWith ? [
+      { label: t("markdown.openInDefaultApp"), icon: <ExternalLink size="sm" />, onSelect: () => openWith("default") },
+      { label: t("workspace.showInFolder"), icon: <FolderOpen size="sm" />, onSelect: () => openWith("reveal") },
+    ] : []),
+    "separator",
+    { label: t("workspace.copyPath"), icon: <Copy size="sm" />, onSelect: () => copyText(path) },
+    ...(absolutePath ? [{ label: t("markdown.copyFullPath"), onSelect: () => copyText(absolutePath) }] : []),
+  ];
+  return <ContextMenu inline items={items}>
+    <a ref={anchor} className="workspace-file-link" data-file-kind={iconKind} href={href}
+      onPointerEnter={() => show(FILE_PREVIEW_DELAY)} onPointerLeave={hide}
+      // A click focuses the link too; only keyboard focus shows the card.
+      onFocus={(event) => { if (event.currentTarget.matches(":focus-visible")) show(0); }}
+      onBlur={hide} onContextMenu={hide}
+      onClick={(event) => {
+        event.preventDefault();
+        hide();
+        onOpen(path);
+      }}><FileIcon size={13} aria-hidden="true" />{children}</a>
+    {preview ? <WorkspaceFilePreview anchor={anchor} path={path} kind={iconKind} projectId={projectId} /> : null}
+  </ContextMenu>;
+}
+
+function joinWorkspacePath(root: string, path: string): string {
+  const separator = /^[A-Za-z]:\\/.test(root) || (root.includes("\\") && !root.includes("/")) ? "\\" : "/";
+  return `${root.replace(/[\\/]+$/, "")}${separator}${separator === "/" ? path : path.replaceAll("/", "\\")}`;
+}
+
+/**
+ * The card a project file link shows on hover: its path and, for an image, a
+ * thumbnail. Other media is not downloaded just to be hovered.
+ */
+function WorkspaceFilePreview({ anchor, path, kind, projectId }: {
+  anchor: RefObject<HTMLAnchorElement | null>;
+  path: string;
+  kind: WorkspaceFileIconKind;
+  projectId?: string;
+}) {
+  const card = useRef<HTMLDivElement>(null);
+  const style = useAnchoredPosition(true, anchor, card, "top-start");
+  const image = kind === "image";
+  const media = useWorkspaceAssetUrl(image ? projectId : undefined, path, 0, undefined, image && Boolean(projectId));
+  const FileIcon = FILE_ICON_COMPONENTS[kind];
+  const name = path.split("/").at(-1) ?? path;
+  return createPortal(
+    <div ref={card} className="markdown-file-preview" role="tooltip" style={style}>
+      {image && projectId ? <div className="markdown-file-preview-media">
+        {media.url ? <img src={media.url} alt="" />
+          : media.error ? <span className="markdown-file-preview-error"><TriangleAlert size="sm" aria-hidden="true" />{t("markdown.fileUnavailable")}</span>
+          : <span className="markdown-file-preview-loading" aria-label={t("workspace.loadingPreview")} />}
+      </div> : null}
+      <div className="markdown-file-preview-name"><FileIcon size={13} aria-hidden="true" /><span>{name}</span></div>
+      <div className="markdown-file-preview-path">{path}</div>
+      <div className="markdown-file-preview-hint">{t("markdown.fileLinkHint")}</div>
+    </div>,
+    document.body,
+  );
+}
 
 export function workspaceFileIconKind(filePath: string): WorkspaceFileIconKind {
   const name = filePath.split("/").at(-1)?.toLocaleLowerCase() ?? "";
@@ -89,7 +301,7 @@ export function workspaceLinkPath(href: string | undefined, workspacePath?: stri
     } catch {
       return undefined;
     }
-  } else if (/^[a-z][a-z\d+.-]*:/i.test(value)) {
+  } else if (/^[a-z][a-z\d+.-]*:/i.test(value) && !WINDOWS_DRIVE_PATH.test(value)) {
     return undefined;
   }
   value = value.split(/[?#]/, 1)[0];
@@ -164,7 +376,7 @@ function MarkdownCodeBlock({ children }: { children?: ReactNode }) {
           }
           if (attempt === copyAttempt.current) setCopyResult({ code, copied });
         }}>
-          {result?.copied ? <Check size={12} /> : <Copy size={12} />}
+          {result?.copied ? <Check size="xs" /> : <Copy size="xs" />}
           <span>{t(result ? (result.copied ? "common.copied" : "common.copyFailed") : "common.copy")}</span>
         </button>
       </div>

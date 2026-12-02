@@ -1,6 +1,6 @@
 import type { ProjectPreviewSettings } from "./preview-settings.js";
 import type { PublishCommunityGame, PublishDeployment } from "./publish-v1.js";
-import type { MultiplayerManifestConfig } from "@ohmygame/sdk/protocol";
+import type { MultiplayerManifestConfig } from "@ohmygame/game-sdk/protocol";
 import type { WebSearchToolMetadata } from "./web-search.js";
 import type { DiffHunk } from "./line-diff.js";
 import type { GameTuningState } from "./game-tuning.js";
@@ -10,9 +10,10 @@ import type { AccountProfileIds, AgentRuntimeAuthStatus, AgentRuntimeId, Approva
 export type PreviewStatus = "waiting" | "stopped" | "starting" | "ready" | "error";
 export type AgentStatus = "idle" | "running" | "cancelling" | "error";
 /** The types a person makes projects of. */
-export const PROJECT_TYPE_IDS = ["general", "web-game", "interactive-story", "asset-canvas", "godot-game"] as const;
+export const PROJECT_TYPE_IDS = ["general", "web-game", "asset-canvas", "godot-game"] as const;
+export type BuiltinProjectType = (typeof PROJECT_TYPE_IDS)[number];
 /** `plugin` is an AI plugin workspace's hidden project: it opens from the Plugins page, and no list of projects shows it. */
-export type ProjectType = (typeof PROJECT_TYPE_IDS)[number] | "plugin";
+export type ProjectType = BuiltinProjectType | "plugin";
 export const PROJECT_PACKAGE_MANAGERS = ["npm", "pnpm", "yarn", "bun"] as const;
 export type ProjectPackageManager = (typeof PROJECT_PACKAGE_MANAGERS)[number];
 export const PREVIEW_VIEWPORTS = ["fit", "tablet", "mobile", "mobile-landscape"] as const;
@@ -32,6 +33,9 @@ export function isPreviewViewport(value: unknown): value is PreviewViewport {
 }
 export const PROJECT_FILE_OPEN_MODES = ["default", "reveal", "vscode", "zed", "text-editor"] as const;
 export type ProjectFileOpenMode = (typeof PROJECT_FILE_OPEN_MODES)[number];
+/** The code editors a project's files open in, by the names people know them by. */
+export const PROJECT_FILE_EDITORS = { vscode: "VS Code", zed: "Zed" } as const;
+export type ProjectFileEditor = keyof typeof PROJECT_FILE_EDITORS;
 
 /** One quota window of a coding agent's account, such as its 5-hour or weekly limit. */
 export interface AgentUsageLimit {
@@ -86,7 +90,15 @@ export interface AgentModel extends AgentModelRef {
   reasoningLevels: AgentReasoningLevel[];
   /** A coding agent model's own effort/variant values, kept separate from Pi's reasoning enum. */
   nativeReasoningLevels?: string[];
+  /** The coding agent can run this model in fast mode: quicker replies that use more of the plan's usage. */
+  fastMode?: boolean;
   contextWindow?: number;
+  /**
+   * A coding agent's model that can also answer outside a conversation, such
+   * as on the canvas or for a plugin, because its agent can run with none of
+   * its own tools.
+   */
+  standalone?: boolean;
 }
 
 export interface AgentModelCatalog {
@@ -97,6 +109,11 @@ export interface AgentModelCatalog {
   /** Pi catalogs refreshing in the background; existing models remain available. */
   loadingProviders?: string[];
   defaultModel?: AgentModelRef;
+  /**
+   * With coding agents listed: the model that answers outside a conversation
+   * (canvas text, ideas) without a choice, `defaultModel` when it can.
+   */
+  textDefaultModel?: AgentModelRef;
   defaultReasoningLevel: AgentReasoningLevel;
   defaultNativeReasoningLevel?: string;
 }
@@ -176,7 +193,15 @@ export interface CustomImageModelSettings {
   aspectRatios: ImageAspectRatio[];
   maxReferenceImages: number;
   maxOutputs: ImageOutputCount;
+  /** OpenAI Images only; saved only when it is `endpoint`. */
+  outputFormat?: ImageOutputFormat;
 }
+/**
+ * What an OpenAI Images request asks for. `webp` sends `output_format` (PNG for a
+ * transparent background); `endpoint` leaves it out for relays that reject it.
+ */
+export type ImageOutputFormat = "webp" | "endpoint";
+export const IMAGE_OUTPUT_FORMATS = ["webp", "endpoint"] as const satisfies readonly ImageOutputFormat[];
 
 export type VideoProtocol = "openrouter-videos" | "seedance";
 export interface CustomVideoModelSettings {
@@ -252,8 +277,12 @@ export interface CustomProviderDetails extends CustomProviderSettings {
 
 export type DiscoverProviderModelsRequest = Pick<SaveCustomProviderRequest, "baseUrl" | "api" | "authentication" | "apiKey" | "preset"> & { providerId?: string };
 
+export interface DiscoveredProviderModel extends CustomProviderModel {
+  /** Fields supplied by the endpoint itself. ID-only refreshes must preserve previous limits. */
+  reportedFields?: DiscoveredLanguageField[];
+}
 export interface DiscoveredProviderModels {
-  models: CustomProviderModel[];
+  models: DiscoveredProviderModel[];
   truncated?: boolean;
   warnings?: string[];
   source?: "provider" | "presets";
@@ -277,12 +306,15 @@ export interface OpenAIImageConnectionSettings {
   connectionAvailable: boolean;
   connectionBaseUrl?: string;
   models: OpenAIImageModelConfiguration[];
+  outputFormat: ImageOutputFormat;
 }
 export interface SaveOpenAIImageConnectionRequest {
   mode: OpenAIImageConnectionMode;
   baseUrl: string;
   apiKey?: string;
   models: OpenAIImageModelConfiguration[];
+  /** Omitted keeps `webp`. */
+  outputFormat?: ImageOutputFormat;
 }
 export type DiscoverOpenAIImageModelsRequest = Pick<SaveOpenAIImageConnectionRequest, "mode" | "baseUrl" | "apiKey">;
 export interface DiscoveredOpenAIImageModels {
@@ -305,6 +337,9 @@ export interface CustomReasoningCapabilities {
   catalogThinkingLevelMap?: CustomThinkingLevelMap;
 }
 
+export const DISCOVERED_LANGUAGE_FIELDS = ["contextWindow", "maxTokens", "reasoning", "supportsImages"] as const;
+export type DiscoveredLanguageField = typeof DISCOVERED_LANGUAGE_FIELDS[number];
+
 export interface CustomProviderModel {
   id: string;
   name: string;
@@ -316,6 +351,12 @@ export interface CustomProviderModel {
   /** Only explicit user overrides are written to the SDK model definition. */
   thinkingLevelMap?: CustomThinkingLevelMap;
   reasoningCapabilities?: CustomReasoningCapabilities;
+  /** Explicit Anthropic wire format. Automatic removes a previously saved override. */
+  thinkingMode?: "automatic" | "adaptive" | "budget";
+  /** Anthropic capability reported by the configured endpoint. */
+  reportedAdaptiveThinking?: boolean;
+  /** Omitted for manually configured models. Fetch updates only the named fields. */
+  automaticFields?: DiscoveredLanguageField[];
   supportsImages: boolean;
   // compat: since beta.4.1, remove from beta.6 and 2026-11-08. Custom providers before modelConfigurationVersion 2.
   /** Undefined is a legacy language model; an empty object is explicitly unassigned. */
@@ -365,6 +406,8 @@ export interface MediaProviderStatus {
   providerName: string;
   state: "ready" | "empty" | "error";
   message?: string;
+  /** What the person still has to set up, so the menu can say so in their language. */
+  setup?: "api-key";
 }
 
 export interface MediaModelCatalog<Model> {
@@ -410,6 +453,9 @@ export interface BackgroundRemovalModel extends ImageModelRef {
   providerName: string;
 }
 
+/** Values for an image model's own settings, by key. */
+export type ImageModelParams = Record<string, string | number | boolean>;
+
 export interface ImageModel extends ImageModelRef {
   name: string;
   providerName: string;
@@ -421,6 +467,10 @@ export interface ImageModel extends ImageModelRef {
   minReferenceImages?: number;
   /** A reference image can provide the subject when no text prompt is present (API 2.33). */
   promptOptionalWithReference?: boolean;
+  /** A plugin model's own settings, such as a camera view, in the asked language. */
+  params?: import("./plugins.js").PluginParamView[];
+  /** What each reference picture is for, in order, in the asked language. */
+  referenceImageLabels?: string[];
   maxOutputs: ImageOutputCount;
   /** `plugin`: a plugin's media adapter makes it. */
   protocol: ImageProtocol | "codex-cli" | "plugin";
@@ -478,6 +528,8 @@ export interface PreviewRuntimeState {
   revision?: number;
   pages?: { client: string; source: import("./preview-page.js").PreviewPageSource; path: string }[];
   stopReason?: "manual" | "idle" | "settings" | "recovery";
+  /** What the waiting or failed preview is about, when the app knows: the folder holds no web project. */
+  issue?: "no-web-project";
 }
 
 export type ProjectNameSource = "default" | "ai" | "manual";
@@ -493,6 +545,12 @@ export interface ProjectAppearance {
   /** Set while the project has an uploaded logo. */
   logo?: true;
 }
+
+/**
+ * Where a project from elsewhere came from: a folder that already had files,
+ * or an imported archive. A project made in OhMyGame has none.
+ */
+export type ProjectOrigin = "opened" | "imported";
 
 export interface ProjectState extends ProjectPreviewSettings {
   id: string;
@@ -529,6 +587,10 @@ export interface ProjectState extends ProjectPreviewSettings {
   preview: PreviewRuntimeState;
   publication?: PublicationState;
   appearance?: ProjectAppearance;
+  /** Kept on this computer only; see `projectEngaged`. */
+  origin?: ProjectOrigin;
+  /** When the person first played or messaged a project from elsewhere. */
+  engagedAt?: string;
 }
 
 export interface ProjectRunSettings extends ProjectPreviewSettings {
@@ -580,10 +642,15 @@ export interface AssetCanvasTextReference {
   nodeId: string;
 }
 
-export interface AssetCanvasTextGenerationRequest {
+/** How hard a model thinks: Pi's level for a Pi model, the agent's own for a coding agent's. */
+export interface TextEffort {
+  reasoningLevel?: AgentReasoningLevel;
+  nativeReasoningLevel?: string;
+}
+
+export interface AssetCanvasTextGenerationRequest extends TextEffort {
   instruction: string;
   model?: AgentModelRef;
-  reasoningLevel?: AgentReasoningLevel;
   referenceSource?: AssetCanvasTextGenerationSource;
 }
 
@@ -592,13 +659,16 @@ export interface AssetCanvasTextGenerationSource {
   nodeId: string;
 }
 
+/** The error code of a request for text when no language model is set up at all. */
+export const NO_TEXT_MODEL = "no_text_model";
+
 export interface AssetCanvasTextGenerationResponse {
   text: string;
   model: AgentModelRef;
 }
 
 export type AssetCanvasNode = (
-  | { id: string; type: "group"; position: AssetCanvasPosition; data: { name: string; pixelStyle?: import("./canvas-pixel-style.js").PixelArtLevel } }
+  | { id: string; type: "group"; position: AssetCanvasPosition; data: { name: string; /** The density assigned by an earlier Home template. */ pixelStyle?: import("./canvas-pixel-style.js").PixelArtLevel } }
   | { id: string; type: "table"; position: AssetCanvasPosition; data: { tableId: string } }
   /** Any other project file or folder, by project-relative path. */
   | { id: string; type: "file"; position: AssetCanvasPosition; data: { path: string; directory?: true } }
@@ -613,6 +683,8 @@ export type AssetCanvasNode = (
     instruction: string;
     model?: AgentModelRef;
     reasoningLevel?: AgentReasoningLevel;
+    /** A coding agent's own effort, for its model. */
+    nativeReasoningLevel?: string;
     references?: AssetCanvasTextReference[];
   } }
   | { id: string; type: "image"; position: AssetCanvasPosition; data: {
@@ -621,12 +693,12 @@ export type AssetCanvasNode = (
     backgroundRemoval?: true;
     presetId?: import("./canvas-image-presets.js").CanvasImagePreset;
     promptExpanded?: boolean;
+    /** Palette expectation saved by earlier pixel presets. */
+    pixelStyle?: import("./canvas-pixel-style.js").PixelArtLevel;
     /** Prompt parts managed by the Effect Library template. */
     effectBasePrompt?: string;
     effectColor?: "original" | "ice-blue" | "electric-purple" | "toxic-green" | "gold";
     effectRhythm?: "sample" | "quick" | "extended";
-    /** Pixel density used when expanding this image's preset prompt. */
-    pixelStyle?: import("./canvas-pixel-style.js").PixelArtLevel;
     /** User action substituted into an editable continuous-action template. */
     actionDescription?: string;
     materialStyle?: import("./canvas-image-presets.js").CanvasMaterialStyle;
@@ -638,6 +710,8 @@ export type AssetCanvasNode = (
     generationMode?: "character-asset" | "continuous-actions" | "all-actions";
     promptSource?: AssetCanvasTextReference;
     model?: ImageModelRef;
+    /** The model's own settings the person changed from their defaults. */
+    modelParams?: ImageModelParams;
     resolution: ImageResolution;
     aspectRatio: ImageAspectRatio;
     images: AssetCanvasReference[];
@@ -685,10 +759,10 @@ export type AssetCanvasNode = (
   | { id: string; type: "animate-3d"; position: AssetCanvasPosition; data: {
     model?: Model3DModelRef;
     options?: Model3DOptions;
-    /** The source GLB: a 3D output node, a model Asset node, or a Library model. */
+    /** The source GLB: a 3D output node, or a model Asset node. */
     source?: AssetCanvasReference;
     heightMeters: number;
-    /** Library actions in clip order. */
+    /** Actions from the connection's action library, in clip order. */
     actionIds: Model3DActionId[];
     assetId?: string;
   } }
@@ -781,12 +855,12 @@ export interface PromptReference {
 }
 
 /**
- * Editor context sent with a prompt, such as the Node open in the Playable
- * editor, an element picked in its preview, a drawing on it, or media added from it. The agent reads `text`; the
+ * Editor context sent with a prompt, such as the Design document, a canvas
+ * board, an element picked in the game's preview, or a plugin's panel. The agent reads `text`; the
  * conversation shows only the label.
  */
 export interface PromptContext {
-  kind: "playable-node" | "playable-element" | "playable-drawing" | "playable-asset" | "playable-moment" | "design-document" | "canvas-board" | "preview-element";
+  kind: "design-document" | "canvas-board" | "preview-element" | "plugin-panel";
   label: string;
   text: string;
 }
@@ -905,6 +979,13 @@ export type ThreadItem = (
   | {
       id: string;
       turnId: string;
+      /** A plan a planning turn proposes, as the agent wrote it, such as Claude Code's or Codex's own. */
+      type: "proposedPlan";
+      markdown: string;
+    }
+  | {
+      id: string;
+      turnId: string;
       type: "dynamicToolCall";
       toolCallId: string;
       tool: string;
@@ -939,9 +1020,9 @@ export type ThreadItem = (
       turnId: string;
       type: "retry";
       status: Extract<ItemStatus, "inProgress" | "completed" | "failed">;
-      attempt: number;
-      maxAttempts: number;
-      delayMs: number;
+      attempt?: number;
+      maxAttempts?: number;
+      delayMs?: number;
       error: ThreadItemError;
     }
   | {
@@ -991,20 +1072,16 @@ export interface ConversationDetail {
   conversation: ConversationSummary;
   agent: ConversationAgentState;
   settings: ConversationAgentSettings;
-  plan: PlanSessionState;
   turns: Turn[];
   cursor: number;
+  /** The runtime that owns this event cursor. */
+  eventEpoch?: string;
   pendingPrompts: PendingPrompt[];
   scheduledMessages: ScheduledMessage[];
 }
 
-export type PlanMode = "normal" | "planning" | "awaiting_approval" | "executing";
-export type PromptMode = Extract<PlanMode, "normal" | "planning">;
-
-export interface PlanSessionState {
-  mode: PlanMode;
-  plan?: PlanState;
-}
+/** A planning turn only reads the project and proposes a plan; the person carries it out with a normal turn. */
+export type PromptMode = "normal" | "planning";
 
 export interface QuestionnaireOption {
   value: string;
@@ -1079,6 +1156,7 @@ export interface UpdateAgentDefaultsRequest {
 }
 export interface RenameConversationRequest { title: string }
 export type SetConversationModelRequest = AgentModelRef;
+export interface SetConversationFastModeRequest { enabled: boolean }
 /** Validated against the selected model: Pi enum or native effort/variant. */
 export interface SetConversationReasoningRequest { level: string }
 export interface ConversationAgentSettings {
@@ -1086,6 +1164,8 @@ export interface ConversationAgentSettings {
   model?: AgentModelRef;
   reasoningLevel?: AgentReasoningLevel;
   nativeReasoningLevel?: string;
+  /** Fast mode for the conversation's coding agent model; only set while that model offers it. */
+  fastMode?: boolean;
 }
 export interface PromptRequest {
   prompt: string;
@@ -1097,7 +1177,7 @@ export interface PromptRequest {
   mode?: PromptMode;
 }
 
-export interface ReviseLastPromptRequest { prompt: string }
+export interface ReviseLastPromptRequest { prompt: string; mode?: PromptMode }
 export interface ScheduleMessageRequest { prompt: string; at: number }
 
 export interface PromptResponse {
@@ -1118,16 +1198,22 @@ export interface ConversationCapabilities {
     projectTypes?: ProjectType[];
     /** The project types it works in (`appliesTo`); absent means every type. */
     appliesTo?: string[];
-    /** Off in this project (on Home: not on in every project); mentioning it turns it on. */
+    /** Home only: not on in every project, so the project it starts turns it on. A project lists only what's on in it. */
     off?: true;
     /** What turning it on needs the person to allow first. */
     asks?: string[];
+    /** What it is (`pluginRoles`); the @ menu offers engines and tools, as models and agents are picked elsewhere. */
+    roles?: import("./plugin-roles.js").PluginRole[];
   }>;
   skills: Array<{
     name: string;
     description: string;
     pluginDisplayName?: string;
     marketplaceDisplayName?: string;
+    /** Optional project Skill label when its display name differs from its invocation name. */
+    displayName?: string;
+    /** From the project's own folders, which the conversation's coding agent reads. */
+    fromProject?: true;
   }>;
 }
 
@@ -1140,7 +1226,6 @@ export interface WorkspaceFile {
   modifiedAt?: string;
   prompt?: string;
   previewPath?: string;
-  libraryAssetId?: string;
   origin?: LibraryAssetOrigin;
   purpose?: LibraryAssetPurpose;
 }
@@ -1148,7 +1233,8 @@ export interface WorkspaceFile {
 export type LibraryAssetOrigin = "generated" | "uploaded" | "workspace" | "builtin" | "unknown";
 export type LibraryAssetPurpose = "asset" | "reference";
 
-export interface LibraryAsset {
+/** A media file in a project, with what is known of it. */
+export interface MediaAsset {
   audio?: import("./audio.js").AudioAssetData;
   model3d?: Model3DMetadata;
   id: string;
@@ -1162,16 +1248,8 @@ export interface LibraryAsset {
   width?: number;
   height?: number;
   prompt?: string;
-  /** The prompt as it was asked for, when plugins changed it before the image was generated. */
-  requestedPrompt?: string;
-  /** Plugins that changed the request before the image was generated, in order. */
-  pluginChanges?: import("./plugin-hooks.js").ImageHookRecord[];
   origin?: LibraryAssetOrigin;
   purpose?: LibraryAssetPurpose;
-  /** Project copies remain available by ID without appearing in the saved collection. */
-  saved?: boolean;
-  /** The Library video this one was cut from, and the part of it kept, in seconds. */
-  derivedFrom?: LibraryAssetDerivation;
   /** The plugin source it was added from, and what that source said about it. */
   sourcedFrom?: LibraryAssetSourcing;
 }
@@ -1187,7 +1265,7 @@ export interface LibraryAssetSourcing {
   url?: string;
 }
 
-/** A place the Library browses beside Local, contributed by a plugin. */
+/** A place a project's assets are searched and added from, contributed by a plugin. */
 export interface LibrarySource {
   /** `publisher/name:source`. */
   id: string;
@@ -1195,24 +1273,39 @@ export interface LibrarySource {
   pluginName: string;
   title: string;
   description?: string;
-  media: LibraryAsset["mediaType"][];
+  media: MediaAsset["mediaType"][];
+  /** How long a browse of it (no search words) is shown again without asking it; ten minutes when absent. */
+  cacheSeconds?: number;
+  /** Its own ways to browse it, in place of the media kinds; the first is chosen at first. */
+  collections?: { id: string; title: string }[];
+  /** The sites its results' `embed` pages may come from: the hosts its plugin asks to connect to (API 2.35.0). */
+  embedHosts?: string[];
 }
 
 export interface LibrarySourceSearchRequest {
   source: string;
   query: string;
-  media?: LibraryAsset["mediaType"];
+  media?: MediaAsset["mediaType"];
   /** The `next` of the page before. */
   cursor?: string;
+  /** One of the source's `collections`. */
+  collection?: string;
 }
 
 /** One result of a source's search; nothing is downloaded until it is added. */
 export interface LibrarySourceItem {
   id: string;
   name: string;
-  mediaType: LibraryAsset["mediaType"];
+  mediaType: MediaAsset["mediaType"];
   /** An `https:` or `data:image/…` picture of it. */
   thumbnail?: string;
+  /** For audio, an `https:` or `data:audio/…` URL to listen to before adding it (API 2.35.0). */
+  preview?: string;
+  /**
+   * An `https:` page that shows it, such as a 3D viewer, which its details
+   * load on request; only from one of its source's `embedHosts` (API 2.35.0).
+   */
+  embed?: string;
   width?: number;
   height?: number;
   duration?: number;
@@ -1227,29 +1320,7 @@ export interface LibrarySourceResults {
   next?: string;
 }
 
-export interface LibraryAssetDerivation {
-  assetId: string;
-  trim: { start: number; end: number };
-}
-
-export interface LibraryAssetProject {
-  id: string;
-  name: string;
-  type: ProjectType;
-}
-
-export interface LibraryAssetSummary extends LibraryAsset {
-  projects: LibraryAssetProject[];
-  referenceOnly: boolean;
-}
-
 export type LibraryUploadMediaType = MediaContentType;
-
-export interface CreateLibraryImageRequest {
-  name: string;
-  purpose?: LibraryAssetPurpose;
-  image: PromptImage & { mediaType: "image/png" | "image/jpeg" | "image/webp" };
-}
 
 export interface LineChanges {
   added: number;
@@ -1266,6 +1337,8 @@ export interface TurnChanges {
   undone?: boolean;
   /** How many of the files that undo left as they are, because they were changed again after the turn. */
   kept?: number;
+  /** The project's file history from before this turn was cleared, so its files can no longer be shown, undone or reapplied. */
+  cleared?: boolean;
 }
 
 export interface CheckpointChangeItem {
@@ -1279,6 +1352,17 @@ export interface CheckpointChangeItem {
    * or changed again afterwards. Left out while the Agent is working.
    */
   state?: "applied" | "undone" | "changed";
+}
+
+/**
+ * What a project's file history takes on disk. `removableBytes` and `turns`
+ * come with a time: what clearing the history before it frees, and how many
+ * turns can no longer be undone afterwards.
+ */
+export interface CheckpointHistory {
+  bytes: number;
+  removableBytes?: number;
+  turns?: number;
 }
 
 /** A file as one checkpoint holds it. */
@@ -1374,6 +1458,8 @@ export type ToolId = (typeof TOOL_IDS)[number];
 interface RunSizedImageToolRequest {
   prompt: string;
   imageModel?: ImageModelRef;
+  /** Values for the model's own settings; only a model that declares them takes them. */
+  params?: ImageModelParams;
   transparentBackground?: boolean;
   size?: ImageSize;
   resolution?: never;
@@ -1388,6 +1474,8 @@ interface RunSizedImageToolRequest {
 interface RunConfiguredImageToolRequest {
   prompt: string;
   imageModel?: ImageModelRef;
+  /** Values for the model's own settings; only a model that declares them takes them. */
+  params?: ImageModelParams;
   transparentBackground?: boolean;
   size?: never;
   resolution: ImageResolution;
@@ -1404,7 +1492,8 @@ export type RunImageToolRequest = RunSizedImageToolRequest | RunConfiguredImageT
 export interface Run3DToolRequest {
   operation?: Exclude<Model3DOperation, "animate">;
   prompt?: string;
-  sourceAssetId?: string;
+  /** The project's GLB to retexture or remesh. */
+  sourcePath?: string;
   options?: Model3DOptions;
   images: PromptImage[];
   model?: Model3DModelRef;
@@ -1425,14 +1514,16 @@ export interface RunVideoToolRequest {
 
 export interface VideoGenerationReference {
   type: "image" | "video" | "audio";
-  assetId: string;
+  /** A media file in the project. */
+  path: string;
 }
 
-/** Rigs a Library model and bakes the selected provider's preset actions into it. */
+/** Rigs one of the project's models and bakes the selected provider's preset actions into it. */
 export interface RunAnimate3DToolRequest {
   model?: Model3DModelRef;
   options?: Model3DOptions;
-  assetId: string;
+  /** The project's GLB. */
+  path: string;
   actionIds: Model3DActionId[];
   heightMeters?: number;
 }
@@ -1449,6 +1540,11 @@ export interface ToolRunFile {
   role?: "audio" | "subtitles" | "metadata";
   name: string;
   mediaType: string;
+  /** What the file is called once saved in a project: the start of its prompt, such as `red-dragon-sprite.png`. */
+  title?: string;
+  model3d?: Model3DMetadata;
+  audio?: import("./audio.js").AudioAssetData;
+  /** The canvas asset it became, once a canvas saved it. */
   assetId?: string;
 }
 
@@ -1511,6 +1607,25 @@ export interface RuntimeEventData {
    * (epoch milliseconds), as one replayed later is.
    */
   "plugin.draft.capture": { setupId: string; request: string; panel?: string; revision: string; expires: number };
+  /**
+   * An agent wants to see a plugin panel of the project: a desktop window
+   * claims it, shows the panel, captures it and answers at
+   * `/projects/:id/plugin-panel-captures/:request`. Stale after `expires`
+   * (epoch milliseconds), as one replayed later is.
+   */
+  "plugin.panel.capture": { request: string; plugin: string; panel: string; expires: number };
+  /** The agent stopped waiting for a panel's screenshot; the window that took it stops. */
+  "plugin.panel.capture.cancel": { request: string };
+  /**
+   * A tool a plugin's panel page answers: the window shows the panel, hands
+   * its page the call and answers at `/projects/:id/plugin-page-tools/:request`.
+   * Stale after `expires` (epoch milliseconds), as one replayed later is.
+   */
+  "plugin.page.tool": { request: string; plugin: string; version: string; panel: string; tool: string; input: unknown; expires: number };
+  /** The caller gave up on a page tool call; the page hears so. */
+  "plugin.page.tool.cancel": { request: string };
+  /** A plugin's native code shows one of its panels (`context.panels.open`), with the state its page hears. */
+  "plugin.panel.open": { plugin: string; panel: string; state?: unknown; expires: number };
   /** Files in the project changed, from OhMyGame or outside it; watched only while a plugin in it wants to know. */
   "project.files.changed": { paths: string[]; truncated?: boolean };
   "preview.updated": { preview: PreviewRuntimeState };
@@ -1524,7 +1639,8 @@ export interface RuntimeEventData {
   "workspace.restored": { version: string; changed: string[]; recovery?: boolean; checkpointId?: string };
   "workspace.undone": { checkpointId: string; kept: number; undone?: boolean };
   "workspace.reapplied": { checkpointId: string; undone: boolean; kept: number };
-  "plan.mode.changed": PlanSessionState;
+  /** The user cleared the project's file history from before this time, in milliseconds since the epoch. */
+  "history.cleared": { before: number };
   "item.started": { item: ThreadItem };
   "item.updated": { item: ThreadItem };
   "item.completed": { item: ThreadItem };
@@ -1554,6 +1670,11 @@ export const RUNTIME_EVENT_TYPES = [
   "plugin.command.progress",
   "plugin.notice",
   "plugin.draft.capture",
+  "plugin.panel.capture",
+  "plugin.panel.capture.cancel",
+  "plugin.page.tool",
+  "plugin.page.tool.cancel",
+  "plugin.panel.open",
   "project.files.changed",
   "preview.updated",
   "preview.picked",
@@ -1564,12 +1685,12 @@ export const RUNTIME_EVENT_TYPES = [
   "workspace.restored",
   "workspace.undone",
   "workspace.reapplied",
+  "history.cleared",
   "item.started",
   "item.updated",
   "item.completed",
   "item.agentMessage.delta",
   "item.reasoning.textDelta",
-  "plan.mode.changed",
   "agent.completed",
   "agent.cancelled",
   "agent.error",
@@ -1581,6 +1702,10 @@ export const RUNTIME_EVENT_TYPES = [
   "publish.completed",
   "publish.error",
 ] as const satisfies readonly RuntimeEventType[];
+// Every event the daemon sends is one the app reads: one missing from the list is dropped (see parseRuntimeEvent).
+type UnlistedRuntimeEvent = Exclude<RuntimeEventType, (typeof RUNTIME_EVENT_TYPES)[number]>;
+const everyRuntimeEventListed: [UnlistedRuntimeEvent] extends [never] ? true : UnlistedRuntimeEvent = true;
+void everyRuntimeEventListed;
 
 export type RuntimeEvent<T extends RuntimeEventType = RuntimeEventType> = T extends RuntimeEventType
   ? {

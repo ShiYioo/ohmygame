@@ -16,10 +16,12 @@ import type {
   ApprovalRequestDetails,
 } from "../../shared/agent-runtimes.js";
 import { CHECKPOINT_ENTRY, recordCheckpoint } from "../checkpoint-extension.js";
-import type { CodingSession, SkillCatalogItem } from "../agent.js";
+import type { CodingSession, CodingSessionEvent, DeliverQuestionnaireAnswers, NativeRetryDetails, SkillCatalogItem } from "../agent.js";
 import { handoffSummary } from "./handoff.js";
 import { invokedSkills } from "./skills.js";
+import type { ProjectSkill } from "./project-skills.js";
 import { NATIVE_API } from "./replay.js";
+import { PROPOSED_PLAN_TOOL } from "./driver-context.js";
 
 /** The custom entry that records which native session a conversation's branch continues. */
 export const NATIVE_SESSION_ENTRY = "ohmygame-native-session";
@@ -70,6 +72,8 @@ export interface NativeTurnInput {
   readOnly: boolean;
   /** The Skills the person named with `$name`; each agent loads them its own way. */
   skills?: string[];
+  /** Named Skills from the project's own folders, which the agent loaded itself. */
+  projectSkills?: ProjectSkill[];
 }
 
 /** A tool result in the shape OhMyGame's own tools return, so artifacts and images show the same way. */
@@ -114,6 +118,8 @@ export interface NativeTurnSink {
   toolStarted(callId: string): void;
   toolUpdate(callId: string, result: NativeToolResult): void;
   toolResult(callId: string, result: NativeToolResult, isError: boolean): void;
+  /** A plan the agent proposed in its own plan mode, which the conversation shows as the plan for the person to read. */
+  proposedPlan(callId: string, markdown: string): void;
   usage(
     usage: NativeUsage,
     contextWindow?: number,
@@ -123,10 +129,15 @@ export interface NativeTurnSink {
   ): void;
   /**
    * Tokens spent since the last report, once for each request or turn, for
-   * the totals in Settings → Account. `model` names a model other than the
+   * the totals in Settings → Usage. `model` names a model other than the
    * turn's, such as the one the agent reports it used.
    */
   spent(usage: NativeUsage, model?: string): void;
+  /** Shows a terminal error while the adapter waits for the turn to settle. */
+  error?(message: string): void;
+  retryStart?(details: NativeRetryDetails): void;
+  /** The provider resumed streaming. Turn settlement handles any remaining retry. */
+  retryRecovered?(): void;
   compaction(
     phase: "start" | "end",
     result?: {
@@ -140,7 +151,7 @@ export interface NativeTurnSink {
   /** Asks the person; `callId` names the tool call the request is about, when the agent says. */
   requestUserInput(
     input: QuestionnaireInput,
-    options: { callId: string; signal: AbortSignal; allowAutomatic: boolean },
+    options: { callId: string; signal: AbortSignal; allowAutomatic: boolean; deliver?: DeliverQuestionnaireAnswers },
   ): Promise<QuestionnaireResult>;
   requestApproval(
     details: ApprovalRequestDetails,
@@ -157,6 +168,8 @@ export interface NativeDriver {
     signal: AbortSignal,
   ): Promise<NativeTurnOutcome>;
   interrupt(): Promise<void>;
+  /** Starts the agent ahead of its first turn, so that turn begins sooner. */
+  warm?(): Promise<void>;
   compact?(
     sink: NativeTurnSink,
     signal: AbortSignal,
@@ -190,6 +203,8 @@ export interface NativeSessionOptions {
   toolNames: readonly string[];
   setActiveTools?(names: readonly string[]): void;
   skills?: () => SkillCatalogItem[];
+  /** The project's own Skills in `skills`, which the agent loads itself. */
+  projectSkills?: readonly ProjectSkill[];
   /** The account's quota windows, whenever the CLI reports them. */
   onLimits?(limits: AgentUsageLimit[]): void;
   /** The account's quota windows as last reported by any conversation, or a check of the CLI. */
@@ -227,7 +242,7 @@ export class NativeCodingSession implements CodingSession {
   readonly emitsInitialUserMessage = true;
   readonly messages: unknown[] = [];
   #driver: NativeDriver;
-  #listeners = new Set<(event: AgentSessionEvent) => void>();
+  #listeners = new Set<(event: CodingSessionEvent) => void>();
   #followUps: Array<{ text: string; images: PromptImage[] }> = [];
   #steering: Array<{ text: string; images: PromptImage[] }> = [];
   #running?: NativeRun;
@@ -270,7 +285,7 @@ export class NativeCodingSession implements CodingSession {
     });
   }
 
-  subscribe(listener: (event: AgentSessionEvent) => void): () => void {
+  subscribe(listener: (event: CodingSessionEvent) => void): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
   }
@@ -537,7 +552,7 @@ export class NativeCodingSession implements CodingSession {
     return this.options.requestApproval(details, toolCallId, signal);
   }
 
-  emit(event: AgentSessionEvent): void {
+  emit(event: CodingSessionEvent): void {
     this.#emit(event);
   }
 
@@ -582,7 +597,11 @@ export class NativeCodingSession implements CodingSession {
       if (summary) wire = `${summary}\n\n${wire}`;
       this.#handoff = false;
     }
-    const skills = invokedSkills(this.#pendingUserMessageId ? wire : text, this.getSkills().map((skill) => skill.name));
+    const project = new Map(this.options.projectSkills?.map((skill) => [skill.name, skill]));
+    const named = invokedSkills(this.#pendingUserMessageId ? wire : text, this.getSkills().map((skill) => skill.name));
+    const skills = named.filter((name) => !project.has(name));
+    const projectSkills = named.flatMap((name) => project.get(name) ?? []);
+    const asked = { ...(skills.length ? { skills } : {}), ...(projectSkills.length ? { projectSkills } : {}) };
     // A crash or interrupted write must never leave an earlier ready marker
     // claiming that this native context still matches the branch.
     this.#storeNativeState("active");
@@ -591,7 +610,7 @@ export class NativeCodingSession implements CodingSession {
     try {
       try {
         outcome = await this.#driver.runTurn(
-          { text: wire, images: wireImages, readOnly: this.#readOnly, ...(skills.length ? { skills } : {}) },
+          { text: wire, images: wireImages, readOnly: this.#readOnly, ...asked },
           turn.sink(),
           signal,
         );
@@ -605,7 +624,7 @@ export class NativeCodingSession implements CodingSession {
             text: summary ? `${summary}\n\n${currentPrompt}` : currentPrompt,
             images: wireImages,
             readOnly: this.#readOnly,
-            ...(skills.length ? { skills } : {}),
+            ...asked,
           },
           turn.sink(),
           signal,
@@ -745,7 +764,7 @@ export class NativeCodingSession implements CodingSession {
     return true;
   }
 
-  #emit(event: AgentSessionEvent): void {
+  #emit(event: CodingSessionEvent): void {
     for (const listener of this.#listeners) {
       try {
         listener(event);
@@ -769,6 +788,7 @@ interface ToolState {
  * turn ends; each tool result is its own message, as in a Pi session.
  */
 class TurnRecorder {
+  #retrying = false;
   #assistant?: { message: AssistantRecord; blocks: Map<string, number> };
   #tools = new Map<string, ToolState>();
   /** Cumulative text survives flushing an assistant before a tool starts. */
@@ -805,6 +825,10 @@ class TurnRecorder {
       },
       toolResult: (callId, result, isError) =>
         this.#toolResult(callId, result, isError),
+      proposedPlan: (callId, markdown) => {
+        this.#toolCall(callId, PROPOSED_PLAN_TOOL, { plan: markdown });
+        this.#toolResult(callId, { content: [{ type: "text", text: "The plan is shown to the user." }] }, false);
+      },
       spent: (usage, model) => {
         if (usage.input + usage.output + usage.cacheRead + usage.cacheWrite <= 0)
           return;
@@ -818,6 +842,19 @@ class TurnRecorder {
           cacheWrite: usage.cacheWrite,
           at: Date.now(),
         } satisfies StoredNativeUsage);
+      },
+      error: (message) => {
+        this.#retrying = false;
+        this.session.emit({ type: "native_turn_error", message });
+      },
+      retryStart: (details) => {
+        this.#retrying = true;
+        this.session.emit({ type: "native_retry_start", ...details });
+      },
+      retryRecovered: () => {
+        if (!this.#retrying) return;
+        this.#retrying = false;
+        this.session.emit({ type: "native_retry_recovered" });
       },
       usage: (usage, contextWindow, contextTokens, turnFigures) => {
         this.#usage = usage;
@@ -1209,7 +1246,8 @@ export function latestNativeSession(
   return undefined;
 }
 
-async function bounded(
+/** Whether `work` settles within `timeout` milliseconds. */
+export async function bounded(
   work: Promise<unknown>,
   timeout: number,
 ): Promise<boolean> {

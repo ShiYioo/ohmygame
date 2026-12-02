@@ -71,8 +71,8 @@ describe("ProviderVideos", () => {
     const configured = new ProviderVideos(async () => runtime(), request);
     const unavailable = new ProviderVideos(async () => runtime(false), request);
 
-    await expect(configured.models()).resolves.toEqual([expect.objectContaining({ id: "bytedance/seedance-2.0-mini" })]);
-    await expect(unavailable.models()).resolves.toEqual([]);
+    await expect((await configured.catalog()).models).toEqual([expect.objectContaining({ id: "bytedance/seedance-2.0-mini" })]);
+    await expect((await unavailable.catalog()).models).toEqual([]);
   });
 
   it("lists configured official providers even when OpenRouter is unavailable", async () => {
@@ -81,7 +81,7 @@ describe("ProviderVideos", () => {
 
     await expect(videos.catalog()).resolves.toEqual({
       models: expect.arrayContaining([
-        expect.objectContaining({ provider: "volcengine-ark", id: "doubao-seedance-2-5-260628" }),
+        expect.objectContaining({ provider: "volcengine-ark", id: "doubao-seedance-2-5-260628", imageReferenceMode: "reference", referenceModes: ["reference", "frame"], frameAspectRatios: ["adaptive"] }),
         expect.objectContaining({ provider: "volcengine-ark", id: "doubao-seedance-2-0-260128" }),
       ]),
       providers: [{ provider: "volcengine-ark", providerName: "Volcengine Ark", state: "ready" }],

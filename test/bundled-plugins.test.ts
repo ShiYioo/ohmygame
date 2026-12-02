@@ -24,8 +24,8 @@ describe("bundled plugins", () => {
     try {
       const beta = [...new Set(services.index.entries().filter((entry) => entry.manifest.beta && isAppWidePlugin(entry.manifest)).map((entry) => entry.id))].sort();
       expect(beta).toEqual([
-        "ohmygame/aseprite", "ohmygame/blender", "ohmygame/cocos-creator", "ohmygame/douyin-minigame",
-        "ohmygame/game-studio", "ohmygame/tiled", "ohmygame/unity", "ohmygame/web-game-studio", "ohmygame/wechat-minigame",
+        "ohmygame/aseprite", "ohmygame/blender", "ohmygame/douyin-minigame",
+        "ohmygame/game-studio", "ohmygame/tiled", "ohmygame/web-game-studio", "ohmygame/wechat-minigame",
       ]);
       for (const id of beta) {
         const entry = services.index.get(id)!;
@@ -68,7 +68,7 @@ describe("bundled plugins", () => {
         "game-playtest", "game-tuning", "game-ui-frontend", "phaser-2d-game", "react-three-fiber-game", "sprite-pipeline",
         "three-webgl-game", "web-3d-asset-pipeline", "web-game-foundations", "web-game-studio",
       ]);
-      expect(names(services, "ohmygame/game-studio")).toEqual(["general", "godot-game", "interactive-story"]);
+      expect(names(services, "ohmygame/game-studio")).toEqual(["general", "godot-game"]);
       expect(skillNames(services, "ohmygame/game-studio")).toEqual(["game-foundations", "game-qa", "game-studio"]);
       expect(services.grants.plugin("ohmygame/game-studio")?.enabled).toBe(true);
     } finally {

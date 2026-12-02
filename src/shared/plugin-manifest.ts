@@ -1,16 +1,18 @@
 import { parsePluginJson } from "./plugin-json.js";
 import { isBrowserUrl } from "./browser.js";
 import { Type, type Static } from "typebox";
-import { Errors } from "typebox/value";
+import { Check, Errors } from "typebox/value";
 import { AUDIO_KINDS, AUDIO_OUTPUT_FORMATS, AUDIO_SAMPLE_RATES, AUDIO_PROMPT_MAX_LENGTH } from "./audio.js";
 import { MODEL_3D_MIN_POLYCOUNT, CUSTOM_MODEL_APIS, IMAGE_ASPECT_RATIOS, IMAGE_RESOLUTIONS, VIDEO_ASPECT_RATIOS, VIDEO_REFERENCE_MODES, VIDEO_RESOLUTIONS } from "./contracts.js";
 import { MAX_CAPTURE_FRAME, PLUGIN_GAME_USE_INPUT, PLUGIN_GAME_USE_OPERATIONS, type PluginGameUseInput, type PluginGameUseOperation, type PluginGameUseSpec } from "./playtest.js";
 import { isNewerPluginVersion, isPluginVersion } from "./plugins.js";
+import { hasSettingsStatusCommand } from "./plugin-settings.js";
 import { PREVIEW_FILTER_COLOR_SPACES, PREVIEW_FILTER_MAX_COEFFICIENT } from "./preview-filter.js";
 import { GAMEPAD_BUTTONS, GAMEPAD_STICKS, KEY_CODE_PATTERN, STICK_DIRECTIONS } from "./preview-input.js";
 import { PLUGIN_UI_MAJORS, PLUGIN_UI_PREVIEW_MAJORS } from "./plugin-ui-versions.js";
 import { compileWhen } from "./plugin-when.js";
 import { PLUGIN_HOOKS, PLUGIN_INSTRUCTIONS_MAX_CHARS } from "./plugin-hooks.js";
+import { panelStateIssue } from "./plugin-panel-state.js";
 
 // The plugin manifest at `.ohmygame-plugin/plugin.json`, read at
 // install time without running any plugin code. The TypeBox schemas below
@@ -21,7 +23,7 @@ import { PLUGIN_HOOKS, PLUGIN_INSTRUCTIONS_MAX_CHARS } from "./plugin-hooks.js";
 export const PLUGIN_MANIFEST_SCHEMA_URL =
   "https://www.ohmygame.ai/schema/plugin-2.json";
 /** The plugin API this host implements; manifests name the range they need. */
-export const PLUGIN_HOST_API_VERSION = "2.34.0";
+export const PLUGIN_HOST_API_VERSION = "2.38.0";
 
 /** `./path` inside the package, without `..` segments or backslashes. */
 const RelativePath = (pattern = "") =>
@@ -30,10 +32,15 @@ const RelativePath = (pattern = "") =>
     minLength: 3,
     maxLength: 500,
   });
+const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const Slug = Type.String({
-  pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+  pattern: SLUG.source,
   maxLength: 64,
 });
+/** Whether a value is an id a manifest gives its panels, commands and the like. */
+export function isSlug(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 64 && SLUG.test(value);
+}
 const CamelId = Type.String({
   pattern: "^[a-z][a-zA-Z0-9]*$",
   maxLength: 64,
@@ -42,6 +49,13 @@ const SnakeId = Type.String({
   pattern: "^[a-z][a-z0-9_]*$",
   maxLength: 64,
 });
+const PLUGIN_DISPLAY_NAME_MAX = 80;
+export function pluginDisplayNameIssue(name: string): string | undefined {
+  if (!name || name.trim() !== name || /[\r\n\u0085\u2028\u2029]/u.test(name) || [...name].length > PLUGIN_DISPLAY_NAME_MAX)
+    return "displayName must be a single line of 1 to " + PLUGIN_DISPLAY_NAME_MAX + " characters without surrounding whitespace";
+  return undefined;
+}
+
 /** Shown in the UI: literal text, or a `%key%` from the plugin's locales. */
 const Text = (maxLength = 200) => Type.String({ minLength: 1, maxLength });
 const HttpsUrl = Type.String({ pattern: "^https://[^\\s]+$", maxLength: 500 });
@@ -70,6 +84,7 @@ export const PLUGIN_CATEGORIES = [
   "templates",
   "agent",
   "provider",
+  "gateway",
   "art",
   "3d",
   "audio",
@@ -109,6 +124,7 @@ export const PLUGIN_SLOTS = [
   "canvas.add",
   "canvas.node",
   "game.more",
+  "game.start",
 ] as const;
 
 /** Colour tokens a theme may set; everything else derives from them. */
@@ -173,6 +189,18 @@ const Capabilities = Type.Object(
     game: Type.Optional(Type.Boolean()),
     /** App-wide native session access and persistent activation (API 2.5.0). */
     sessions: Type.Optional(Type.Boolean()),
+    /**
+     * Pages and native code ask the language models the person set up, which
+     * counts toward their use of each provider (API 2.35.0).
+     */
+    models: Type.Optional(Type.Boolean()),
+    /**
+     * Pages make images and audio with the models the person set up, which
+     * may cost them (API 2.38.0).
+     */
+    media: Type.Optional(Type.Boolean()),
+    /** Pages add files they make to the project's media (API 2.35.0). */
+    library: Type.Optional(Type.Boolean()),
     network: Type.Optional(
       Type.Array(
         Type.String({ pattern: "^[a-z0-9.-]+(?::\\d+)?$", maxLength: 253 }),
@@ -199,6 +227,12 @@ const ProjectType = Type.Object(
     title: Text(),
     description: Type.Optional(Text(500)),
     icon: Type.Optional(Icon),
+    /**
+     * The type's picture on its Home card and the new project dialog's banner
+     * (API 2.38.0): a PNG, JPEG or WebP up to the screenshot size limit, shown
+     * 2:1 and cropped to fill. Without one, the plugin's icon stands in.
+     */
+    cover: Type.Optional(RelativePath("\\.(?:png|jpe?g|webp)")),
     template: Type.Optional(RelativePath("/?")),
     recognize: Type.Optional(
       Type.Object(
@@ -274,6 +308,11 @@ const Tool = Type.Object(
     input: RelativePath("\\.json"),
     output: Type.Optional(RelativePath("\\.json")),
     timeoutSeconds: Type.Optional(TimeoutSeconds),
+    /**
+     * The panel whose page answers this tool, instead of the native entry
+     * (API 2.35.0). The app shows the panel while the page answers.
+     */
+    panel: Type.Optional(Slug),
   },
   { additionalProperties: false },
 );
@@ -293,7 +332,11 @@ const CommandRun = Type.Union([
     { tool: SnakeId, input: Type.Optional(Type.Unknown()) },
     { additionalProperties: false },
   ),
-  Type.Object({ openPanel: Slug }, { additionalProperties: false }),
+  Type.Object(
+    // `state` is what its page hears it was opened with (API 2.35.0).
+    { openPanel: Slug, state: Type.Optional(Type.Unknown()) },
+    { additionalProperties: false },
+  ),
   Type.Object(
     { openSettings: Type.Literal(true) },
     { additionalProperties: false },
@@ -344,8 +387,15 @@ const Command = Type.Object(
 /** What a canvas node's input accepts or its output makes. */
 export const CANVAS_NODE_MEDIA = ["image", "text", "audio", "video", "model"] as const;
 export const CANVAS_NODE_MAX_INPUTS = 8;
-export const CANVAS_NODE_MAX_PARAMS = 16;
-const CanvasNodeParam = Type.Object(
+/** Most settings a canvas node or media model declares. */
+export const PLUGIN_MAX_PARAMS = 16;
+const ParamOptionValue = Type.String({ minLength: 1, maxLength: 200 });
+/**
+ * A setting a canvas node or a media model shows: text, a number, on or off,
+ * or one of its options. An option is its value, or (API 2.38) `{ value,
+ * title }` to show a title and send the value.
+ */
+const PluginParam = Type.Object(
   {
     type: Literals(["text", "number", "boolean", "select"]),
     title: Text(),
@@ -354,17 +404,61 @@ const CanvasNodeParam = Type.Object(
       Type.Union([Type.String({ maxLength: 4000 }), Type.Number(), Type.Boolean()]),
     ),
     options: Type.Optional(
-      Type.Array(Type.String({ minLength: 1, maxLength: 200 }), {
-        minItems: 1,
-        maxItems: 50,
-        uniqueItems: true,
-      }),
+      Type.Array(
+        Type.Union([
+          ParamOptionValue,
+          Type.Object({ value: ParamOptionValue, title: Text() }, { additionalProperties: false }),
+        ]),
+        { minItems: 1, maxItems: 50 },
+      ),
     ),
     minimum: Type.Optional(Type.Number()),
     maximum: Type.Optional(Type.Number()),
   },
   { additionalProperties: false },
 );
+export type PluginParamDefinition = Static<typeof PluginParam>;
+const PluginParams = Type.Record(
+  Type.String({ pattern: "^[a-z][a-zA-Z0-9]{0,63}$" }),
+  PluginParam,
+  { additionalProperties: false },
+);
+
+/** An option's value: the option itself, or its `value`. */
+export function pluginParamOptionValue(option: string | { value: string }): string {
+  return typeof option === "string" ? option : option.value;
+}
+
+/** What's wrong with settings beyond their schema, as [path under the settings, message]. */
+export function pluginParamIssues(params: Record<string, PluginParamDefinition>): Array<[string, string]> {
+  const issues: Array<[string, string]> = [];
+  const entries = Object.entries(params);
+  if (entries.length > PLUGIN_MAX_PARAMS) issues.push(["", `at most ${PLUGIN_MAX_PARAMS} settings`]);
+  for (const [key, param] of entries) {
+    // A board keeps settings in plain objects, where these names are already taken.
+    if (key in Object.prototype) issues.push([`/${key}`, `${key} is a reserved name`]);
+    const at = `/${key}`;
+    if (param.type === "select") {
+      const values = param.options?.map(pluginParamOptionValue);
+      if (!values) issues.push([`${at}/options`, "a select needs options"]);
+      else {
+        if (new Set(values).size !== values.length) issues.push([`${at}/options`, "has an option twice"]);
+        if (param.default !== undefined && !values.includes(String(param.default)))
+          issues.push([`${at}/default`, "must be one of the options"]);
+      }
+    } else if (param.options) issues.push([`${at}/options`, "only a select has options"]);
+    if ((param.minimum !== undefined || param.maximum !== undefined) && param.type !== "number")
+      issues.push([at, "only a number has a minimum or maximum"]);
+    if (param.minimum !== undefined && param.maximum !== undefined && param.minimum > param.maximum)
+      issues.push([`${at}/minimum`, "must not be more than the maximum"]);
+    const expected = param.type === "boolean" ? "boolean" : param.type === "number" ? "number" : "string";
+    if (param.default !== undefined && typeof param.default !== expected)
+      issues.push([`${at}/default`, `must be a ${expected}`]);
+    else if (typeof param.default === "number" && ((param.minimum !== undefined && param.default < param.minimum) || (param.maximum !== undefined && param.default > param.maximum)))
+      issues.push([`${at}/default`, "must be within the minimum and maximum"]);
+  }
+  return issues;
+}
 
 /**
  * A node a plugin adds to Asset Canvas: what it takes, the settings it
@@ -390,13 +484,7 @@ const CanvasNode = Type.Object(
         { maxItems: CANVAS_NODE_MAX_INPUTS },
       ),
     ),
-    params: Type.Optional(
-      Type.Record(
-        Type.String({ pattern: "^[a-z][a-zA-Z0-9]{0,63}$" }),
-        CanvasNodeParam,
-        { additionalProperties: false },
-      ),
-    ),
+    params: Type.Optional(PluginParams),
     output: Literals(CANVAS_NODE_MEDIA),
     run: Type.Object(
       { native: CamelId, timeoutSeconds: Type.Optional(TimeoutSeconds) },
@@ -409,8 +497,8 @@ const CanvasNode = Type.Object(
 export const ASSET_SOURCE_MEDIA = ["image", "video", "audio", "model"] as const;
 
 /**
- * A place the Library browses for media, such as a free asset site, shown as
- * a tab beside Local. Its `search` and `fetch` are native command handlers
+ * A place the Assets panel browses for media, such as a free asset site,
+ * shown as a tab beside This project. Its `search` and `fetch` are native command handlers
  * (API 2.5.0).
  */
 const AssetSource = Type.Object(
@@ -422,6 +510,21 @@ const AssetSource = Type.Object(
     search: CamelId,
     fetch: CamelId,
     timeoutSeconds: Type.Optional(TimeoutSeconds),
+    /**
+     * How long the panel shows a browse of it again (no search words, by
+     * kind) without asking the plugin; 0 never. Ten minutes when left out
+     * (API 2.35.0).
+     */
+    cacheSeconds: Type.Optional(Type.Integer({ minimum: 0, maximum: 86_400 })),
+    /**
+     * Its own ways to browse it, shown in this order as one row of choices in
+     * place of the media kinds; the first is chosen at first, and `search`
+     * gets the one chosen as `collection` (API 2.35.0).
+     */
+    collections: Type.Optional(Type.Array(
+      Type.Object({ id: Slug, title: Text(40) }, { additionalProperties: false }),
+      { minItems: 2, maxItems: 12 },
+    )),
   },
   { additionalProperties: false },
 );
@@ -443,6 +546,8 @@ const CanvasPreset = Type.Object(
     title: Text(),
     description: Type.Optional(Text(500)),
     board: RelativePath("\\.json"),
+    /** API 2.38: a PNG, GIF, JPEG or WebP picture of what the preset makes, at most 1 MB, for its card in Asset Presets. */
+    preview: Type.Optional(RelativePath("\\.(?:png|gif|jpe?g|webp)")),
   },
   { additionalProperties: false },
 );
@@ -552,6 +657,10 @@ const MediaImageModel = Type.Object(
     promptOptionalWithReference: Type.Optional(Type.Literal(true)),
     /** API 2.34: multiple outputs are ordered animation frames composed by the host. */
     animationFrames: Type.Optional(Type.Literal(true)),
+    /** API 2.38: settings the node shows under the model, sent as `params`. */
+    params: Type.Optional(PluginParams),
+    /** API 2.38: what each reference picture is for, in order, such as the start frame. */
+    referenceImageLabels: Type.Optional(Type.Array(Text(), { minItems: 1, maxItems: 16 })),
   },
   { additionalProperties: false },
 );
@@ -626,9 +735,6 @@ const MediaAudioModel = Type.Object(
   },
   { additionalProperties: false },
 );
-
-/** What a plugin's 3D model can make from (API 2.5.0). */
-export const PLUGIN_3D_OPERATIONS = ["text", "image"] as const;
 
 const Media3DModel = Type.Object(
   {
@@ -790,6 +896,10 @@ export function mediaModelIssues(kind: PluginMediaKind, model: PluginMediaModel 
       issues.push(["maxReferenceImageDimension", "requires maxReferenceImages greater than zero"]);
     if (image.promptOptionalWithReference && !image.maxReferenceImages)
       issues.push(["promptOptionalWithReference", "requires maxReferenceImages greater than zero"]);
+    if ("params" in image && image.params)
+      for (const [at, message] of pluginParamIssues(image.params)) issues.push([`params${at}`, message]);
+    if ("referenceImageLabels" in image && image.referenceImageLabels && image.referenceImageLabels.length > (image.maxReferenceImages ?? 0))
+      issues.push(["referenceImageLabels", "must not name more pictures than maxReferenceImages"]);
   }
   if (kind === "video") {
     const video = model as PluginMediaModels["video"];
@@ -885,9 +995,42 @@ const Agent = Type.Object(
     installUrl: Type.Optional(HttpsUrl),
     /** What to run in a terminal to sign in. */
     loginCommand: Type.Optional(Type.String({ minLength: 1, maxLength: 300 })),
+    /**
+     * How the agent starts with none of its own tools, MCP servers or
+     * configured instructions, so it can answer outside a conversation, such
+     * as for canvas text or a plugin's models (API 2.38.0). An agent without
+     * it is offered only in conversations.
+     */
+    sealed: Type.Optional(
+      Type.Object(
+        {
+          args: Type.Optional(
+            Type.Array(Type.String({ minLength: 1, maxLength: 2000 }), { maxItems: 20 }),
+          ),
+          env: Type.Optional(
+            Type.Record(
+              Type.String({ pattern: "^[A-Za-z_][A-Za-z0-9_]{0,63}$" }),
+              Type.String({ maxLength: 4000 }),
+              { additionalProperties: false, maxProperties: 20 },
+            ),
+          ),
+        },
+        { additionalProperties: false },
+      ),
+    ),
   },
   { additionalProperties: false },
 );
+
+/**
+ * What the person sees beside the server in the plugin's Settings: how to get
+ * it running (`setup`, plain text, `%key%` for a translation) and a page about
+ * it (`docs`). Never part of how the server starts.
+ */
+const McpServerGuide = {
+  setup: Type.Optional(Text(1000)),
+  docs: Type.Optional(HttpsUrl),
+};
 
 /** A string that may name configuration values as `${config.field}`. */
 const Template = (maxLength = 2000) => Type.String({ maxLength });
@@ -916,6 +1059,7 @@ const McpProcessServer = Type.Object(
       uniqueItems: true,
     }),
     timeoutSeconds: Type.Optional(TimeoutSeconds),
+    ...McpServerGuide,
   },
   { additionalProperties: false },
 );
@@ -936,6 +1080,7 @@ const McpHttpServer = Type.Object(
       uniqueItems: true,
     }),
     timeoutSeconds: Type.Optional(TimeoutSeconds),
+    ...McpServerGuide,
   },
   { additionalProperties: false },
 );
@@ -950,6 +1095,11 @@ const Panel = Type.Object(
     area: Literals(["left", "center", "right", "bottom"]),
     entry: RelativePath("\\.html"),
     when: Type.Optional(When),
+    /**
+     * `onRequest`: the panel joins the layout only when the person, a command
+     * or the plugin opens it, rather than the first time it is offered (API 2.37.0).
+     */
+    opens: Type.Optional(Literals(["onRequest"])),
   },
   { additionalProperties: false },
 );
@@ -1027,11 +1177,13 @@ export const PERSONAL_PUBLISHER = "personal";
  * `@ohmygame` npm scope, which only its organization can publish to.
  */
 export const OHMYGAME_PUBLISHER = "ohmygame";
+/** The publisher of plugins made inside one project, which only it carries. */
+export const PROJECT_PUBLISHER = "project";
 /**
- * Publishers only OhMyGame and its Plugin Builder use, so no package from
+ * Publishers only OhMyGame, its Plugin Builder and projects use, so no package from
  * outside can, apart from OhMyGame's own from npm (`assertAddablePlugin`).
  */
-export const RESERVED_PUBLISHERS: ReadonlySet<string> = new Set([OHMYGAME_PUBLISHER, PERSONAL_PUBLISHER]);
+export const RESERVED_PUBLISHERS: ReadonlySet<string> = new Set([OHMYGAME_PUBLISHER, PERSONAL_PUBLISHER, PROJECT_PUBLISHER]);
 
 /** Whether `id` is a plugin id, `publisher/name`, safe to use as a path. */
 export function isPluginId(id: string): boolean {
@@ -1051,7 +1203,7 @@ export const PluginManifestV2Schema = Type.Object(
       { "ohmygame-api": VersionRange },
       { additionalProperties: false },
     ),
-    displayName: Text(80),
+    displayName: Text(PLUGIN_DISPLAY_NAME_MAX),
     description: Text(300),
     /** The plugin's page shows it under About. */
     longDescription: Type.Optional(Text(2000)),
@@ -1062,6 +1214,30 @@ export const PluginManifestV2Schema = Type.Object(
     /** Still being checked on real projects; the app marks it Beta. */
     beta: Type.Optional(Type.Boolean()),
     icon: Type.Optional(Icon),
+    /**
+     * Where it's on before the person decides: `"project"`, only in projects
+     * that turn it on; `{ files }`, also by itself in a project whose folder
+     * has any of these files (a path from the project root, or `*.ext` for a
+     * file at the root). Without it, a plugin that only adds Skills is on in
+     * every project it suits, and one added from a source is too.
+     */
+    activation: Type.Optional(
+      Type.Union([
+        Type.Literal("project"),
+        Type.Object(
+          {
+            files: Type.Array(
+              Type.String({
+                pattern: `^(?:${PROJECT_PATH_SEGMENT}(?:/${PROJECT_PATH_SEGMENT})*|\\*\\.[A-Za-z0-9]{1,20})$`,
+                maxLength: 200,
+              }),
+              { minItems: 1, maxItems: 10, uniqueItems: true },
+            ),
+          },
+          { additionalProperties: false },
+        ),
+      ]),
+    ),
     /** Project types the plugin suits: built-in ids, or `publisher/name:type`. */
     appliesTo: Type.Optional(
       Type.Array(
@@ -1128,6 +1304,14 @@ export const PluginManifestV2Schema = Type.Object(
         {
           major: Type.Optional(Type.Integer({ minimum: 1, maximum: 999 })),
           preview: Type.Optional(Type.Boolean()),
+          /**
+           * Folders of the project, such as `./pixelfx/`, whose `.js` and
+           * `.mjs` files the plugin's pages may import, with `project.files`
+           * (API 2.35.0).
+           */
+          projectModules: Type.Optional(
+            Type.Array(RelativePath("/?"), { minItems: 1, maxItems: 10, uniqueItems: true }),
+          ),
           accent: Type.Optional(
             Type.Union([
               HexColor,
@@ -1291,7 +1475,12 @@ const COLOR =
   /^(?:#[0-9a-fA-F]{3,4}|#[0-9a-fA-F]{6}|#[0-9a-fA-F]{8}|(?:rgb|rgba|hsl|hsla|oklch|oklab)\([0-9.,%\s/+-]+\))$/;
 
 /** Checks a manifest against the schema and the rules it can't express. */
-export function validatePluginManifest(value: unknown): PluginManifestResult {
+/**
+ * `project`: a plugin a project carries, which nobody browses, so it may leave
+ * out what only the Plugins page and tabs show, such as its icon. Making it a
+ * plugin to share checks it in full.
+ */
+export function validatePluginManifest(value: unknown, { project = false }: { project?: boolean } = {}): PluginManifestResult {
   const ignored: PluginManifestIssue[] = [];
   const known = withoutUnknown(PluginManifestV2Schema as SchemaNode, value, "", ignored);
   const notes = () => (ignored.length ? { ignored } : {});
@@ -1312,6 +1501,14 @@ export function validatePluginManifest(value: unknown): PluginManifestResult {
 
   if (!isPluginVersion(manifest.version))
     issue("/version", "must be a semantic version");
+  if (manifest.ui?.projectModules && !capabilities["project.files"])
+    issue("/ui/projectModules", "pages import the project's modules with the project.files capability");
+  if (manifest.ui?.projectModules && !contributes.panels?.length)
+    issue("/ui/projectModules", "only pages import modules, and the plugin has no panels");
+  // The page server serves no hidden path, so a module there could never load.
+  for (const [index, folder] of (manifest.ui?.projectModules ?? []).entries())
+    if (folder.split("/").some((part) => part.startsWith(".") && part !== "."))
+      issue(`/ui/projectModules/${index}`, "pages can't import modules from a hidden folder");
   if (native !== Boolean(capabilities.native))
     issue(
       "/capabilities/native",
@@ -1383,8 +1580,9 @@ export function validatePluginManifest(value: unknown): PluginManifestResult {
       issue(`/contributes/tools/${index}/name`, `duplicate tool ${tool.name}`);
     toolNames.add(tool.name);
   });
-  if (contributes.tools && !native)
-    issue("/contributes/tools", "tools run in the native entrypoint");
+  // A tool runs in the native entry unless a panel's page answers it.
+  if (contributes.tools?.some((tool) => !tool.panel) && !native)
+    issue("/contributes/tools", "tools run in the native entrypoint unless they name the panel that answers them");
   if (contributes.hooks && !native)
     issue("/contributes/hooks", "hooks run in the native entrypoint");
   contributes.tools?.forEach((tool, index) => {
@@ -1397,6 +1595,10 @@ export function validatePluginManifest(value: unknown): PluginManifestResult {
 
   const slashes = new Set<string>();
   const panels = new Set(contributes.panels?.map((panel) => panel.id));
+  contributes.tools?.forEach((tool, index) => {
+    if (tool.panel !== undefined && !panels.has(tool.panel))
+      issue(`/contributes/tools/${index}/panel`, `no panel ${tool.panel}`);
+  });
   const commands = new Set(contributes.commands?.map((command) => command.id));
   contributes.projectTypes?.forEach((type, index) => {
     // Literal unions read as never in the inferred types, so the declaration is read as written.
@@ -1433,6 +1635,10 @@ export function validatePluginManifest(value: unknown): PluginManifestResult {
       issue(`${path}/run/native`, "needs a native entrypoint");
     if ("openPanel" in run && !panels.has(run.openPanel))
       issue(`${path}/run/openPanel`, `no panel named ${run.openPanel}`);
+    if ("openPanel" in run && run.state !== undefined) {
+      const stateIssue = panelStateIssue(run.state);
+      if (stateIssue) issue(`${path}/run/state`, stateIssue);
+    }
     command.slots?.forEach((slot, slotIndex) => {
       const compiled = slot.when === undefined ? undefined : compileWhen(slot.when);
       if (compiled && !compiled.ok)
@@ -1456,8 +1662,13 @@ export function validatePluginManifest(value: unknown): PluginManifestResult {
     if (!keys.length) issue(`/contributes/inputMaps/${index}`, "presses no keys");
   });
 
-  contributes.assetSources?.forEach((_, index) => {
+  contributes.assetSources?.forEach((source, index) => {
     if (!native) issue(`/contributes/assetSources/${index}/search`, "needs a native entrypoint");
+    const collections = new Set<string>();
+    source.collections?.forEach((collection, at) => {
+      if (collections.has(collection.id)) issue(`/contributes/assetSources/${index}/collections/${at}/id`, `duplicate collection ${collection.id}`);
+      collections.add(collection.id);
+    });
   });
   contributes.canvasNodes?.forEach((node, index) => {
     const path = `/contributes/canvasNodes/${index}`;
@@ -1470,27 +1681,7 @@ export function validatePluginManifest(value: unknown): PluginManifestResult {
       if (input.id in Object.prototype) issue(`${path}/inputs/${inputIndex}/id`, `${input.id} is a reserved name`);
       inputs.add(input.id);
     });
-    const params = Object.entries(node.params ?? {});
-    if (params.length > CANVAS_NODE_MAX_PARAMS)
-      issue(`${path}/params`, `at most ${CANVAS_NODE_MAX_PARAMS} settings`);
-    for (const [key, param] of params) {
-      if (key in Object.prototype) issue(`${path}/params/${key}`, `${key} is a reserved name`);
-      const at = `${path}/params/${key}`;
-      if (param.type === "select") {
-        if (!param.options) issue(`${at}/options`, "a select needs options");
-        else if (param.default !== undefined && !param.options.includes(String(param.default)))
-          issue(`${at}/default`, "must be one of the options");
-      } else if (param.options) issue(`${at}/options`, "only a select has options");
-      if ((param.minimum !== undefined || param.maximum !== undefined) && param.type !== "number")
-        issue(at, "only a number has a minimum or maximum");
-      if (param.minimum !== undefined && param.maximum !== undefined && param.minimum > param.maximum)
-        issue(`${at}/minimum`, "must not be more than the maximum");
-      const expected = param.type === "boolean" ? "boolean" : param.type === "number" ? "number" : "string";
-      if (param.default !== undefined && typeof param.default !== expected)
-        issue(`${at}/default`, `must be a ${expected}`);
-      else if (typeof param.default === "number" && ((param.minimum !== undefined && param.default < param.minimum) || (param.maximum !== undefined && param.default > param.maximum)))
-        issue(`${at}/default`, "must be within the minimum and maximum");
-    }
+    for (const [at, message] of pluginParamIssues(node.params ?? {})) issue(`${path}/params${at}`, message);
   });
 
   contributes.panels?.forEach((panel, index) => {
@@ -1506,6 +1697,9 @@ export function validatePluginManifest(value: unknown): PluginManifestResult {
         issue(`${path}/field`, `no configuration field ${row.field}`);
       if ("action" in row && !commands.has(row.action.command))
         issue(`${path}/action/command`, `no command ${row.action.command}`);
+      // A warning, not an error: plugins published before the app checked this still load.
+      if ("widget" in row && row.widget === "status" && !hasSettingsStatusCommand(manifest))
+        ignored.push({ path, message: "shows only with native code and a native settings-status command with changesFiles: false, so it's ignored" });
     }),
   );
 
@@ -1631,7 +1825,8 @@ export function validatePluginManifest(value: unknown): PluginManifestResult {
     if (syntax) issue(path, syntax);
     if (server.env && Object.keys(server.env).some((key) => key.toUpperCase() === PLUGIN_DATA_ENV))
       issue(`${path}/env`, `${PLUGIN_DATA_ENV} is set by the app`);
-    for (const name of configReferences(server)) {
+    // The guide is text for the person; only how the server starts can name settings.
+    for (const name of configReferences({ ...server, setup: undefined, docs: undefined })) {
       const field = manifest.configuration?.[name];
       if (!field) issue(path, `no configuration field ${name}`);
       else if (field.type === "secret" && !capabilities.secrets)
@@ -1639,7 +1834,7 @@ export function validatePluginManifest(value: unknown): PluginManifestResult {
     }
   });
 
-  if (contributes.panels && !manifest.icon)
+  if (contributes.panels && !manifest.icon && !project)
     issue("/icon", "a plugin with panels needs an icon for their tabs");
 
   return issues.length ? { ok: false, issues, ...notes() } : { ok: true, manifest, ...notes() };
@@ -1747,13 +1942,14 @@ export function satisfiesVersionRange(version: string, range: string): boolean {
   return atLeast && isNewerPluginVersion(upper, parsed.core);
 }
 
-/** Why this host can't run a plugin, or undefined when it can. */
+/** Checks a declared API range even if the rest of the manifest is invalid. */
 export function pluginApiIssue(
-  manifest: Pick<PluginManifestV2, "engines">,
+  manifest: unknown,
   hostApi = PLUGIN_HOST_API_VERSION,
 ): { message: string; fix: PluginVersionFix } | undefined {
+  if (!isRecord(manifest) || !isRecord(manifest.engines)) return undefined;
   const range = manifest.engines["ohmygame-api"];
-  if (satisfiesVersionRange(hostApi, range)) return undefined;
+  if (!Check(VersionRange, range) || satisfiesVersionRange(hostApi, range)) return undefined;
   const lowest = /\d+\.\d+\.\d+/.exec(range)?.[0];
   return lowest && isNewerPluginVersion(lowest, hostApi)
     ? {

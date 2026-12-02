@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import path from "node:path";
-import { act, StrictMode } from "react";
+import { act, StrictMode, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PluginSettingsStatus } from "../src/shared/plugin-settings.js";
@@ -16,11 +16,11 @@ const api = {
   revokePluginToolAccess: vi.fn(async (_id: string, _key: string) => []),
   readPluginSettingsStatus: vi.fn(async (_id: string, _signal?: AbortSignal): Promise<PluginSettingsStatus> => ({ message: "Connected", actions: ["pair"] })),
   runPluginSettingsAction: vi.fn<(id: string, command: string) => Promise<PluginSettingsStatus>>(),
+  testPluginMcpServer: vi.fn(async (_id: string, _server: string) => ({ status: "connected" as const, toolCount: 3, message: "\"Editor\" (http://127.0.0.1:8000/mcp) (3 tools)" })),
   restartStorePlugin: vi.fn(async () => {}),
   setStorePluginEveryProject: vi.fn(async () => {}),
   uninstallStorePlugin: vi.fn(async () => {}),
   readPluginUninstall: vi.fn(async () => uninstallPreview),
-  readPluginUsage: vi.fn(async (): Promise<Record<string, string[]>> => ({ "2.0.0": ["Castle"] })),
   readPluginLog: vi.fn(async () => ({ entries: [{ at: "2026-11-04T08:00:00.000Z", level: "error", source: "host", text: "Its extension host stopped (1) while it was running" }], quarantined: true })),
   readStorePluginConfiguration: vi.fn(async () => configuration),
   saveStorePluginConfiguration: vi.fn(async () => configuration),
@@ -47,7 +47,12 @@ vi.doMock(path.resolve("src/renderer/api.ts"), async () => ({
   ...(await vi.importActual(path.resolve("src/renderer/api.ts"))),
   ...api,
 }));
-const { groupStorePlugins, storePluginContributions, StorePluginDetail, SessionBackgroundPrompt } = await import("../src/renderer/plugin-store.js");
+const { groupStorePlugins, marketBlocks, StorePluginRow, StorePluginDetail: Detail, useEveryProjectSwitch, SessionBackgroundPrompt } = await import("../src/renderer/plugin-store.js");
+
+function StorePluginDetail(props: Omit<ComponentProps<typeof Detail>, "everyProject">) {
+  const everyProject = useEveryProjectSwitch(props.onChanged);
+  return <Detail {...props} everyProject={everyProject} />;
+}
 
 const { PluginMediaModels } = await import("../src/renderer/plugin-media-models.js");
 
@@ -137,7 +142,7 @@ it("keeps the background offer in the enabled session plugin's management sectio
   };
   try {
     await render();
-    expect(host.querySelector(".plugin-side .plugin-background-prompt")).not.toBeNull();
+    expect(host.querySelector(".plugin-enable + .plugin-background-prompt")).not.toBeNull();
     for (const overrides of [{ everyProject: false }, { grants: { enabled: false, allowed: ["sessions"] } }, { grants: { enabled: true, allowed: [] } }, { capabilities: [] }] satisfies Partial<StorePlugin>[]) {
       await render(overrides);
       expect(host.querySelector(".plugin-background-prompt")).toBeNull();
@@ -153,6 +158,13 @@ it("groups the store's rows by plugin, newest version first", () => {
     ["acme/maker", "2.0.0", ["2.0.0", "1.0.0"]],
     ["acme/tiles", "1.0.0", ["1.0.0"]],
   ]);
+});
+
+it("marks only the plugin a block names, though its repository holds others at that version", () => {
+  const github = { type: "github" as const, repository: "acme/mono", ref: "main", commit: "a".repeat(40), release: "maker-v1.0.0" };
+  const blocked = { repository: "acme/mono", id: "acme/tiles", version: "1.0.0", reason: "broken" };
+  const market = { status: "ready" as const, plugins: [], blocked: [blocked] };
+  expect(marketBlocks([row("1.0.0", { origin: github }), row("1.0.0", { id: "acme/tiles", origin: github })], market)).toEqual([blocked]);
 });
 
 it("lists what it asks for, turns it on with its one switch and nothing to confirm, and uninstalls one version", async () => {
@@ -181,7 +193,7 @@ it("lists what it asks for, turns it on with its one switch and nothing to confi
   expect(onRemoved).not.toHaveBeenCalled();
 });
 
-it("updates from where it came from, removes older versions no project uses, and says a local one is added again", async () => {
+it("updates from where it came from and says a local one is added again", async () => {
   const onUpdateSource = vi.fn();
   const onAddAgain = vi.fn();
   const origin = { type: "github", repository: "acme/maker", commit: "a".repeat(40) } as const;
@@ -190,17 +202,18 @@ it("updates from where it came from, removes older versions no project uses, and
   await act(async () => root.render(<StorePluginDetail group={group!} updates={[update]} onUpdateSource={onUpdateSource} onAddAgain={onAddAgain} onChanged={async () => {}} onRemoved={() => {}} />));
   await act(async () => button("Update to bbbbbbb").click());
   expect(onUpdateSource).toHaveBeenCalledWith(update);
-  // Castle uses the newest; the two older ones are used nowhere.
-  expect([...document.querySelectorAll(".plugin-store-versions li")].map((item) => item.textContent)).toEqual([
-    "v2.0.0Uninstall", "v1.5.0No project uses itUninstall", "v1.0.0No project uses itUninstall",
-  ]);
-  await act(async () => button("Remove 2 unused versions").click());
-  expect(api.uninstallStorePlugin).toHaveBeenNthCalledWith(1, "acme/maker", "1.5.0");
-  expect(api.uninstallStorePlugin).toHaveBeenNthCalledWith(2, "acme/maker", "1.0.0");
+  // Once that commit or version is installed, it isn't offered again before the next check.
+  const updated = { type: "github", repository: "acme/maker", commit: "b".repeat(40) } as const;
+  await act(async () => root.render(<StorePluginDetail key="updated" group={groupStorePlugins([row("2.0.0", { origin: updated })])[0]!} updates={[update]} onUpdateSource={onUpdateSource} onChanged={async () => {}} onRemoved={() => {}} />));
+  expect(document.body.textContent).not.toContain("Update to");
+  const fromMarket = { id: "acme/maker", version: "2.0.0", source: { type: "market", id: "acme/maker", version: "2.0.0" } } as const;
+  await act(async () => root.render(<StorePluginDetail key="market" group={group!} updates={[fromMarket]} onUpdateSource={onUpdateSource} onChanged={async () => {}} onRemoved={() => {}} />));
+  expect(document.body.textContent).not.toContain("Update to");
+  await act(async () => root.render(<StorePluginDetail key="first" group={group!} updates={[update]} onUpdateSource={onUpdateSource} onAddAgain={onAddAgain} onChanged={async () => {}} onRemoved={() => {}} />));
   expect(document.body.textContent).not.toContain("Added from this computer");
 
   await act(async () => root.render(<StorePluginDetail key="local" group={groupStorePlugins([row("1.0.0")])[0]!} onAddAgain={onAddAgain} onChanged={async () => {}} onRemoved={() => {}} />));
-  expect(document.body.textContent).toContain("Added from this computer, so it has nowhere to update from.");
+  expect(document.body.textContent).toContain("Added from this computer, so it can't update itself.");
   await act(async () => button("Add again").click());
   expect(onAddAgain).toHaveBeenCalled();
 });
@@ -226,7 +239,7 @@ it("says what uninstalling the last version removes and leaves, and can keep its
   const onRemoved = vi.fn();
   const [group] = groupStorePlugins([row("1.0.0")]);
   await act(async () => root.render(<StorePluginDetail group={group!} onChanged={async () => {}} onRemoved={onRemoved} />));
-  await act(async () => document.querySelector<HTMLButtonElement>(".plugin-store-versions button")!.click());
+  await chooseFromMenu("Uninstall");
   const dialog = () => document.querySelector("[role=dialog]")!;
   expect(api.readPluginUninstall).toHaveBeenCalledWith("acme/maker", "1.0.0");
   expect(dialog().textContent).toContain("What you allowed it to do");
@@ -312,7 +325,8 @@ it("shows the plugin's description, Skills and settings under tabs, without a sw
   expect(document.querySelector("h1")!.textContent).toContain("Beta");
   expect(panel("About").hidden).toBe(false);
   expect(panel("About").textContent).toContain("All about Maker.");
-  expect(panel("About").textContent).toContain("in that project alone");
+  // What its switch means is said beside it.
+  expect(document.querySelector(".plugin-enable")!.textContent).toContain("switch it for one project");
   expect(panel("Skills").hidden).toBe(true);
 
   await act(async () => [...document.querySelectorAll<HTMLElement>("[role=tab]")].find((item) => item.textContent?.startsWith("Skills"))!.click());
@@ -330,7 +344,7 @@ it("leaves out what projects turn on for a plugin that only adds model providers
   const [group] = groupStorePlugins([row("1.0.0", { appOnly: true, skills: [], adds: { projectTypes: [], panels: [], commands: [], mcpServers: [], modelProviders: ["NVIDIA"], agents: ["Gemini CLI"], tools: 0, skills: 0 } })]);
   await act(async () => root.render(<StorePluginDetail group={group!} onChanged={async () => {}} onRemoved={() => {}} />));
   expect(document.body.textContent).toContain("NVIDIA");
-  expect(document.body.textContent).not.toContain("in that project alone");
+  expect(document.body.textContent).not.toContain("switch it for one project");
 });
 
 it("shows a plugin's model providers as in Settings, and sets a key in a dialog as the plugin's setting", async () => {
@@ -371,7 +385,7 @@ it("lists a media provider's models, loads more from the vendor, and turns one o
   expect(api.listPluginMediaModels).toHaveBeenCalledWith("plugin.acme.maker.fal", "image");
   // What was listed is off, under the hidden models, which loading opens.
   expect(section().textContent).toContain("2 models were left out");
-  expect(section().textContent).toContain("Hidden models (1)");
+  expect(section().textContent).toContain("Other models (1)");
   const pro = section().querySelector<HTMLInputElement>("input[aria-label='Enable FLUX pro']")!;
   expect(pro.checked).toBe(false);
   expect(section().textContent).toContain("flux/pro · Sharper pictures");
@@ -469,7 +483,7 @@ it("says a preinstalled plugin came with the app, where from, and that it can be
   await act(async () => root.render(<StorePluginDetail group={group!} onChanged={async () => {}} onRemoved={() => {}} />));
   expect(document.querySelector("h1")!.textContent).toContain("Included");
   expect(document.querySelector<HTMLAnchorElement>('a[href="https://github.com/example/tools"]')).not.toBeNull();
-  await act(async () => button("Uninstall").click());
+  await chooseFromMenu("Uninstall");
   expect(document.body.textContent).toContain("Version 1.0.0 and its files");
 });
 
@@ -483,15 +497,9 @@ it("goes back to About when the open tab goes away with the newest version", asy
   expect(document.querySelector<HTMLElement>('[role=tabpanel][aria-label="About"]')!.hidden).toBe(false);
 });
 
-it("offers plugins and their Skills for browsing by what they add", () => {
-  expect(storePluginContributions(row("1.0.0"))).toEqual(["projectType", "skills", "mcp"]);
-  expect(storePluginContributions(row("1.0.0", { skills: [], adds: { projectTypes: [], panels: [], commands: [], mcpServers: [], modelProviders: [], agents: [], tools: 0, skills: 0 } }))).toEqual([]);
-});
-
-
 it("runs declared connection actions, preserves drafts and stops polling hidden settings without cancelling pairing", async () => {
   const { PluginSettingsActions } = await import("../src/renderer/plugin-settings-actions.js");
-  const plugin = row("1.0.0", { everyProject: true, settingsView: { fields: ["path"], status: true, actions: [{ id: "pair", title: "Bind account" }, { id: "cancel-pair", title: "Cancel binding" }] } });
+  const plugin = row("1.0.0", { everyProject: true, settingsView: { fields: ["path"], status: true, connection: true, actions: [{ id: "pair", title: "Bind account" }, { id: "cancel-pair", title: "Cancel binding" }] } });
   let finish!: (value: PluginSettingsStatus) => void;
   api.runPluginSettingsAction.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
   const render = (active: boolean, enabled = true) => root.render(<StrictMode><PluginSettingsActions plugin={plugin} active={active} enabled={enabled} /></StrictMode>);
@@ -517,19 +525,39 @@ it("runs declared connection actions, preserves drafts and stops polling hidden 
 });
 
 it("shows only declared connection fields while retaining legacy saved settings", async () => {
-  const [group] = groupStorePlugins([row("1.0.0", { settingsView: { fields: ["path"], status: true, actions: [] } })]);
+  const [group] = groupStorePlugins([row("1.0.0", { settingsView: { fields: ["path"], status: true, connection: true, actions: [] } })]);
   await act(async () => root.render(<StorePluginDetail group={group!} onChanged={async () => {}} onRemoved={() => {}} />));
   expect(host.querySelectorAll(".plugin-configuration input")).toHaveLength(1);
   expect(host.querySelector<HTMLInputElement>(".plugin-configuration input")!.value).toBe("");
-  const [statusOnly] = groupStorePlugins([row("1.0.0", { settings: [], settingsView: { fields: [], status: true, actions: [] } })]);
+  const [statusOnly] = groupStorePlugins([row("1.0.0", { settings: [], settingsView: { fields: [], status: true, connection: true, actions: [] } })]);
   await act(async () => root.render(<StorePluginDetail group={statusOnly!} onChanged={async () => {}} onRemoved={() => {}} />));
   expect(host.querySelector('[role="tabpanel"][aria-label="Settings"] .plugin-connection')).not.toBeNull();
+});
+
+it("tests a plugin's MCP server from its Settings once it may run, with the guide beside it", async () => {
+  const mcpServers = [{ id: "editor", title: "Editor MCP", url: "http://127.0.0.1:8000/mcp", setup: "Start the editor's server first.", docs: "https://example.com/mcp" }];
+  const [waiting] = groupStorePlugins([row("1.0.0", { mcpServers })]);
+  await act(async () => root.render(<StorePluginDetail group={waiting!} onChanged={async () => {}} onRemoved={() => {}} />));
+  const panel = () => host.querySelector('[role="tabpanel"][aria-label="Settings"] .plugin-mcp-servers')!;
+  expect(panel().textContent).toContain("Start the editor's server first.");
+  expect(panel().textContent).toContain("http://127.0.0.1:8000/mcp");
+  expect(panel().querySelector("a")?.getAttribute("href")).toBe("https://example.com/mcp");
+  expect(panel().querySelector("a")?.textContent).toBe("Documentation");
+  expect(panel().querySelector("button")!.disabled).toBe(true);
+  const [ready] = groupStorePlugins([row("1.0.0", { mcpServers, runnable: true })]);
+  await act(async () => root.render(<StorePluginDetail group={ready!} onChanged={async () => {}} onRemoved={() => {}} />));
+  await act(async () => panel().querySelector("button")!.click());
+  expect(api.testPluginMcpServer).toHaveBeenCalledWith("acme/maker", "editor");
+  expect(panel().textContent).toContain("Connected · 3 tools");
+  api.testPluginMcpServer.mockResolvedValueOnce({ status: "failed" as const, toolCount: 0, message: "Fill in Editor address", missingSettings: ["Editor address"] } as never);
+  await act(async () => panel().querySelector("button")!.click());
+  expect(panel().textContent).toContain("Fill in Editor address above, save, then test again.");
 });
 
 it("opens authorization only from explicit actions and reports saved configuration without secrets", async () => {
   const { PluginSettingsActions } = await import("../src/renderer/plugin-settings-actions.js");
   const link = { title: "Continue in Feishu", url: "https://open.feishu.cn/registration", expiresAt: Date.now() + 60000 };
-  const plugin = row("1.0.0", { settingsView: { fields: ["path"], status: true, actions: [{ id: "begin", title: "Create robot" }, { id: "finish", title: "Connect robot" }] } });
+  const plugin = row("1.0.0", { settingsView: { fields: ["path"], status: true, connection: true, actions: [{ id: "begin", title: "Create robot" }, { id: "finish", title: "Connect robot" }] } });
   const opened = vi.spyOn(window, "open").mockReturnValue(null);
   const changed = vi.fn();
   api.readPluginSettingsStatus.mockResolvedValueOnce({ message: "Waiting", link, actions: ["begin"] });
@@ -726,3 +754,54 @@ it("imports bounded JSON settings, preserves drafts after invalid files and igno
   });
   expect(textarea.checkValidity()).toBe(false);
 });
+
+it("offers an in-place Update button on rows with available updates and shows its busy state", async () => {
+  const onUpdate = vi.fn();
+  const onOpen = vi.fn();
+  const origin = { type: "github", repository: "acme/maker", commit: "c".repeat(40), release: "v1.0.0" } as const;
+  const [group] = groupStorePlugins([row("1.0.0", { origin })]);
+  const market = {
+    status: "ready" as const,
+    plugins: [{ id: "acme/maker", version: "1.2.0", displayName: "Maker", description: "Make games.", asks: [], adds: {}, featured: false, sourceVerified: false, repository: "https://github.com/acme/maker" }],
+    blocked: [],
+  };
+  await act(async () => root.render(<StorePluginRow group={group!} market={market} selected={false} onUpdate={onUpdate} onOpen={onOpen} />));
+  expect(host.querySelector(".installed-plugin-title")?.textContent).toBe("Maker");
+  // As in Discover: a community plugin says whose it is.
+  expect(host.querySelector(".installed-plugin-meta")?.textContent).toBe("Community · @acme");
+  const updateButton = () => host.querySelector<HTMLButtonElement>('button[aria-label="Update Maker"]');
+  expect(updateButton()?.title).toBe("Update to 1.2.0");
+  expect(updateButton()?.disabled).toBe(false);
+  expect(host.querySelector('[role="switch"]')).toBeNull();
+  expect(host.textContent).not.toContain("Update available");
+  await act(async () => updateButton()!.click());
+  expect(onUpdate).toHaveBeenCalledOnce();
+  expect(onOpen).not.toHaveBeenCalled();
+
+  await act(async () => root.render(<StorePluginRow group={group!} market={market} selected={false} updating onUpdate={onUpdate} onOpen={onOpen} />));
+  expect(updateButton()?.disabled).toBe(true);
+  expect(updateButton()?.getAttribute("aria-busy")).toBe("true");
+  expect(updateButton()?.querySelector(".spin")).not.toBeNull();
+
+  await act(async () => root.render(<StorePluginRow group={group!} market={market} selected={false} updateDisabled onUpdate={onUpdate} onOpen={onOpen} />));
+  expect(updateButton()?.disabled).toBe(true);
+  expect(updateButton()?.getAttribute("aria-busy")).toBeNull();
+
+  // Source commit updates show the short commit in the tooltip; no update hides the button.
+  const ghOrigin = { type: "github", repository: "acme/maker", commit: "a".repeat(40) } as const;
+  const [ghGroup] = groupStorePlugins([row("1.0.0", { origin: ghOrigin })]);
+  const sourceUpdate = { id: "acme/maker", commit: "b".repeat(40), source: { type: "github" as const, url: "https://github.com/acme/maker", commit: "b".repeat(40) } };
+  await act(async () => root.render(<StorePluginRow group={ghGroup!} updates={[sourceUpdate]} selected={false} onUpdate={onUpdate} onOpen={onOpen} />));
+  expect(updateButton()?.title).toBe("Update to bbbbbbb");
+
+  await act(async () => root.render(<StorePluginRow group={ghGroup!} selected={false} onUpdate={onUpdate} onOpen={onOpen} />));
+  expect(updateButton()).toBeNull();
+  await act(async () => host.querySelector<HTMLButtonElement>(".installed-plugin-open")!.click());
+  expect(onOpen).toHaveBeenCalledOnce();
+});
+
+/** Picks an item from the plugin page's ⋯ menu. */
+async function chooseFromMenu(label: string) {
+  await act(async () => document.querySelector<HTMLButtonElement>('.plugin-head-actions button[aria-label^="More actions for"]')!.click());
+  await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((item) => item.textContent === label)!.click());
+}

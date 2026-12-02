@@ -7,13 +7,16 @@ project's name menu uses the same archive format and export service, after
 saving the editors' changes. Selecting several projects on the Projects page
 (a cover's checkbox, or ⌘/Ctrl- or Shift-click) offers **Export** and
 **Remove** for all of them; Export saves one archive per project.
-**Import project ZIP…** in the Projects page's **New project** menu creates a
-new project from it. You can also drag one ZIP archive onto the Projects page. Both entry points use the
-same import checks. Import one archive at a time.
+**Import ZIP** in the Projects page's **New project** menu creates a
+new project from it, or from [any other ZIP file](#other-zip-files). You can
+also drag one ZIP file onto the Projects page. Both entry points use the same
+import checks. Import one archive at a time. A folder dragged onto the page
+opens like **Import folder** (desktop app): as the project that already uses
+it, or in the new-project dialog, which keeps the files where they are.
 
 Start with `src/daemon/project-archive.ts`, `src/shared/project-archive.ts`
 and `src/renderer/project-card.tsx`. The focused suites are
-`test/project-archive.test.ts`, `test/project-archive-assets.test.ts` and
+`test/project-archive.test.ts` and
 `test/project-archive-ui.test.tsx`.
 
 ## Layout
@@ -78,24 +81,22 @@ root. An older OhMyGame cannot import an archive of the current layout.
 
 The rest of `.ohmygame/`, such as `.ohmygame/assets.json` and
 `.ohmygame/asset-previews`, is kept so asset prompts and previews travel with
-the assets. An archive from an older OhMyGame keeps them in `.data/`; they
+the assets, and so are the plugins the project carries in `.ohmygame/plugins/`. An archive from an older OhMyGame keeps them in `.data/`; they
 move into `.ohmygame/` on import. `.gitignore`
 files do not change what is exported.
 
-An Interactive Story's graph can point at Library assets outside the
-workspace. Each one is copied to `assets/library/` and `graph.json`
-points at the copy. Export fails
-with the asset's name when one is missing from the Library, and while the
-project's agent is working. It also fails, before anything is downloaded, when
+Export fails while the project's agent is working. It also fails, before anything is downloaded, when
 the archive would exceed the import limits described below.
 
-Export counts every file's extracted contents, including the settings and the
-rewritten story graph. It then writes the ZIP to a temporary file while counting
+Export counts every file's extracted contents, including the settings. It then writes the ZIP to a temporary file while counting
 its actual bytes, including ZIP headers and compression overhead. Both size
 checks finish before a download starts. The completed file streams to the
 response and is removed after the download finishes or is cancelled. Export
 requires temporary disk space for the ZIP; it does not hold the archive in memory.
-The desktop app and browser still collect the download before saving it.
+In the desktop app, the app asks where to save the archive and writes it to
+that file as it arrives, so a large project saves without first being held
+in memory; the web build from Publish saves the same way. A browser collects
+the download before saving it.
 
 ## Import
 
@@ -107,12 +108,16 @@ memory. Import then works like **Duplicate**:
 - the project gets a new id and is stored in OhMyGame's data folder;
 - publish information is never imported;
 - Canvas generation history in `canvas/jobs.json` is bound to the new id;
-- an Interactive Story gets the current agent instructions and schemas;
+- an archive of an Interactive Story, a type OhMyGame no longer has, imports
+  as a web game; see [persistence](runtime.md#persistence);
 - the cover is restored with its mode; one that is too large or not a WebP
   image is dropped, and the next automatic capture replaces it;
 - the logo is restored when `appearance.logo` names one; when it is missing,
   too large or not a WebP image, the project shows its icon instead;
 - preview readiness is checked again.
+- it doesn't run until the person presses Play or sends a message: its
+  dependencies aren't installed and its scripts don't run before then
+  ([automatic policy](preview-runtime.md#automatic-policy-and-idle-collection)).
 
 Settings pass the same checks as saved project settings, and an
 `ohmygame.json` that can't be read is refused. An archive with a newer
@@ -125,12 +130,20 @@ and symbolic links, and creates every file exclusively. An archive
 may hold up to 200,000 entries and 10 GB, counted for the upload and for the
 extracted files. Version control and dependencies inside an archive are
 skipped, as are `.ohmygame/local` and `.ohmygame/build` apart from the
-automatic cover. Other files, such as a hand-made archive's
+automatic cover, at the root or in the one folder it holds, and Finder's
+`__MACOSX/`. Other files, such as a hand-made archive's
 `canvas/jobs.json` or `.env`, are imported as they are.
 
-### Interactive Story project files
+### Other ZIP files
 
-Earlier versions export only Interactive Stories, from Story settings →
-**Export project**. Those ZIP files have neither a manifest nor
-`.ohmygame/settings.json`, and hold `graph.json` at their root. They import as an Interactive Story named after the file; the
-renderer passes the name as `?name=`.
+A ZIP file OhMyGame didn't make imports too. When its root holds only one
+folder, as the ZIP file a file manager makes of a folder does, that folder is
+the workspace and names the project; otherwise the root is, and the project is
+named after the file, which the renderer passes as `?name=`. Finder's
+`__MACOSX/` and `.DS_Store` don't count. The type is the one its
+`ohmygame.json` names; without one, the plugin type that recognizes the files,
+when exactly one does, as for **Import folder** (a Godot project is a Godot
+project); otherwise a web game. An archive with no files is refused.
+
+Earlier versions exported Interactive Stories this way, with `graph.json` at
+the root; they import as web games.

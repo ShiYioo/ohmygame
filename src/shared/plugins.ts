@@ -12,45 +12,51 @@ import type { GamepadKeyMap } from "./preview-input.js";
 export const PROVIDER_KINDS = ["language", "image", "video", "audio", "3d"] as const satisfies readonly ProviderCapability[];
 
 export type PluginOrigin =
-  /** `ref`: the branch or tag it was added from; without one, the default branch. */
+  /**
+   * `ref`: the branch or tag it was added from; without one, the default branch.
+   * `release`: the tag of a release from the market, or one the app brought
+   * along, which updates from the market rather than from a branch.
+   */
   | { type: "github"; repository: string; commit: string; ref?: string; release?: string }
+  /** No longer added or updated, but what was added from npm before keeps working. */
   | { type: "npm"; package: string; version: string; registry: PluginNpmRegistry }
   /** A folder on this computer being developed: it's added again whenever its files change. */
   | { type: "development"; folder: string };
 
 export const PLUGIN_NPM_REGISTRIES = ["npmjs", "npmmirror"] as const;
-/** A registry the app knows by name, or another npm registry by its address, as `customNpmRegistry` writes it. */
+/** A registry the app knew by name, or another npm registry by its address. */
 export type PluginNpmRegistry = (typeof PLUGIN_NPM_REGISTRIES)[number] | `https://${string}`;
 
+/** The GitHub owner whose releases OhMyGame's own plugins come from. */
+export const OHMYGAME_GITHUB_OWNER = "WhiteTowerAI";
+
+/** A repository (`owner/repo`) of OhMyGame's own, where only it releases. */
+export const isOfficialRepository = (repository: string) => repository.toLowerCase().startsWith(`${OHMYGAME_GITHUB_OWNER.toLowerCase()}/`);
+
 /**
- * Another npm registry's address, such as a company's or another mirror's:
- * HTTPS, with no sign-in, query or trailing slash.
- * Undefined when it can't be one. A registry that needs signing in isn't
- * supported, as OhMyGame keeps no npm tokens.
+ * Whether a release on the market, from this GitHub repository (`owner/repo`),
+ * joins a plugin installed from `origin`: one from the same repository, or
+ * OhMyGame's own from its npm scope, which it now releases on GitHub. Its
+ * settings and grants carry over, as from the same source.
  */
-export function customNpmRegistry(value: string): `https://${string}` | undefined {
-  let url: URL;
-  try {
-    url = new URL(value.trim());
-  } catch {
-    return undefined;
-  }
-  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) return undefined;
-  return `${url.origin}${url.pathname.replace(/\/+$/, "")}` as `https://${string}`;
+export function releaseJoins(origin: PluginOrigin | undefined, repository: string): boolean {
+  if (origin?.type === "github") return origin.repository.toLowerCase() === repository.toLowerCase();
+  // compat: since beta.5.11, remove from beta.7 and 2026-12-30. OhMyGame's plugins installed from @ohmygame npm packages move to its GitHub releases.
+  return origin?.type === "npm" && origin.package.startsWith("@ohmygame/") && (PLUGIN_NPM_REGISTRIES as readonly string[]).includes(origin.registry)
+    && isOfficialRepository(repository);
 }
 
 /** Where the Add plugin dialog gets a package. A `.tgz` file is uploaded, so it isn't one of these. */
 export type PluginAddSource =
-  /** `market`: opened from a market card, so only a version the market signs off will do. */
-  | { type: "npm"; name: string; registry: PluginNpmRegistry; version?: string; market?: true }
+  /** A version the market lists, which installs only as the market signed it. */
+  | { type: "market"; id: string; version: string }
   | { type: "github"; url: string; commit?: string }
   /** `development`: the folder is added again whenever its files change. */
   | { type: "directory"; path: string; development?: true };
 
-/** A plugin published on npm that the market lists, at its newest version. */
+/** A plugin released on GitHub that the market lists, at its newest version. */
 export interface MarketPlugin {
   id: string;
-  package: string;
   version: string;
   displayName: string;
   description: string;
@@ -80,22 +86,25 @@ export interface MarketPlugin {
   publishedAt?: string;
   /** When the package was first published. */
   createdAt?: string;
-  /** The listed version's files, unpacked, in bytes. */
+  /** The listed version's archive, in bytes. */
   size?: number;
+  /** Its GitHub repository's page. */
   repository?: string;
-  /** npm's provenance names the repository, or the repository's package.json names the package. */
+  /** The main index checked that the repository's owner is the plugin's publisher. */
   sourceVerified: boolean;
   /** Only when the source is verified. */
   stars?: number;
-  weeklyDownloads?: number;
   featured: boolean;
   /** The index it comes from, when that isn't the main one; its pictures are read from there. */
   source?: string;
 }
 
-/** One published version the maintainers blocked. */
+/** One released version the maintainers blocked. */
 export interface MarketBlock {
-  package: string;
+  /** Its GitHub repository, `owner/repo`. */
+  repository: string;
+  /** The plugin the version holds, when the index says; a repository can hold several. */
+  id?: string;
   version: string;
   reason: string;
 }
@@ -109,7 +118,15 @@ export interface PluginMarketListing {
   sources?: Array<{ url: string; status: "unavailable" | "ready" | "stale" }>;
 }
 
-/** Where the market reads from, as Discover's settings show it. */
+/**
+ * Where a market plugin downloads from. `auto`: OhMyGame's mirror first in
+ * Chinese or in mainland China, GitHub first elsewhere, then the other.
+ * `proxy`: the person's prefix before the GitHub address.
+ */
+export const PLUGIN_DOWNLOAD_SOURCES = ["auto", "github", "mirror", "proxy"] as const;
+export type PluginDownloadSource = (typeof PLUGIN_DOWNLOAD_SOURCES)[number];
+
+/** Where the market reads from, and its plugins download from, as Discover's settings show it. */
 export interface PluginMarketSettings {
   /** The main index's address; empty when there is no market. */
   index: string;
@@ -117,11 +134,14 @@ export interface PluginMarketSettings {
   defaultIndex: string;
   /** More indexes, after the main one. */
   extra: string[];
+  download: PluginDownloadSource;
+  /** The prefix for `proxy`, kept when another source is chosen; empty without one. */
+  proxy: string;
 }
 
 /** What the person reviews before adding a package. */
 export interface PluginAddPreview {
-  /** The same source, pinned to what was read: an npm version or a commit. */
+  /** The same source, pinned to what was read: a market version or a commit. */
   source?: PluginAddSource;
   /** Adding checks the package is still this one. */
   digest: string;
@@ -145,6 +165,8 @@ export const PLUGIN_MANIFEST_PATH = ".ohmygame-plugin/plugin.json";
 export const PLUGIN_ARCHIVE_MAX_ENTRIES = 5_000;
 export const PLUGIN_ARCHIVE_MAX_BYTES = 50 * 1024 * 1024;
 export const PLUGIN_SKILL_CONTENT_MAX_BYTES = 512 * 1024;
+// A mention ends at whitespace or closing punctuation, ASCII or full-width.
+const MENTION_END = "(?=$|[\\s.,!?;:)}\\]，。！？；：、）】》」』”’…])";
 const PLUGIN_MENTION_PATTERN = /\[(@[^\]]+)\]\(plugin:\/\/([^@\s)]+)@([^\s)]+)\)/g;
 
 export function pluginMentionToken(mention: Pick<PluginMention, "displayName">): string {
@@ -190,7 +212,7 @@ function pluginMentionTokens(mentions: readonly PluginMention[]): { pattern: Reg
     .sort((left, right) => pluginMentionToken(right).length - pluginMentionToken(left).length);
   if (ordered.length === 0) return undefined;
   const byToken = new Map(ordered.map((mention) => [pluginMentionToken(mention), mention]));
-  return { pattern: new RegExp(`(?:${[...byToken.keys()].map(escapeRegExp).join("|")})(?=$|[\\s.,!?;:)}\\]])`, "g"), byToken };
+  return { pattern: new RegExp(`(?:${[...byToken.keys()].map(escapeRegExp).join("|")})${MENTION_END}`, "g"), byToken };
 }
 
 export function hasPluginMentionToken(prompt: string, mention: Pick<PluginMention, "displayName">): boolean {
@@ -217,7 +239,7 @@ function uniquePluginMentions(mentions: readonly PluginMention[]): PluginMention
 }
 
 function pluginTokenPattern(token: string): RegExp {
-  return new RegExp(`${escapeRegExp(token)}(?=$|[\\s.,!?;:)}\\]])`, "g");
+  return new RegExp(`${escapeRegExp(token)}${MENTION_END}`, "g");
 }
 
 function escapeRegExp(value: string): string {
@@ -226,7 +248,6 @@ function escapeRegExp(value: string): string {
 
 /** What a plugin adds, for its card's tags and the browse page's category filter. */
 export type PluginContribution = "projectType" | "skills" | "mcp" | "service";
-export const PLUGIN_CONTRIBUTIONS: readonly PluginContribution[] = ["projectType", "skills", "mcp", "service"];
 
 export interface PluginSkillContent {
   id: string;
@@ -268,6 +289,8 @@ export interface PluginMcpResult {
   status: "connected" | "failed" | "needs-auth";
   toolCount: number;
   message?: string;
+  /** Settings to fill in before the server can start, by their titles. */
+  missingSettings?: string[];
   authorizationUrl?: string;
 }
 
@@ -373,6 +396,10 @@ export interface StorePlugin {
   homepage?: string;
   settings: StorePluginSetting[];
   settingsView?: import("./plugin-settings.js").PluginSettingsView;
+  /** Its checks may run now, outside projects: on, and allowed what it asks for (`PluginServices.settingsPlugin`). */
+  runnable?: true;
+  /** Its MCP servers, to test from its Settings: an HTTP server's URL with the saved settings, and how to get each running. */
+  mcpServers?: Array<{ id: string; title: string; url?: string; setup?: string; docs?: string }>;
   /** Its Skills; each `id` reads its content from `/plugins/:id/skill-content`. */
   skills: Array<{ id: string; name: string; description: string }>;
   /** It adds only model providers and agents, which join the app itself whatever projects turn on. */
@@ -409,7 +436,7 @@ export interface ProjectPluginCommand {
   run:
     | { prompt: string; skill?: string; insert?: boolean }
     | { tool: string; input?: unknown }
-    | { openPanel: string }
+    | { openPanel: string; state?: unknown }
     | { openSettings: true }
     | { url: string }
     /** `build: "web"`: the app builds the game for the command first. `input`: the JSON Schema of what it takes. */
@@ -426,17 +453,21 @@ export interface ProjectCanvasNode {
   title: string;
   description?: string;
   inputs: Array<{ id: string; title: string; accepts: CanvasNodeMedia; multiple?: boolean; optional?: boolean }>;
-  params: Array<{
-    key: string;
-    type: "text" | "number" | "boolean" | "select";
-    title: string;
-    description?: string;
-    default?: string | number | boolean;
-    options?: string[];
-    minimum?: number;
-    maximum?: number;
-  }>;
+  params: PluginParamView[];
   output: CanvasNodeMedia;
+}
+
+/** A setting of a plugin's canvas node or media model, in the asked language. */
+export interface PluginParamView {
+  key: string;
+  type: "text" | "number" | "boolean" | "select";
+  title: string;
+  description?: string;
+  default?: string | number | boolean;
+  /** A select's choices: the value sent, and the title shown. */
+  options?: Array<{ value: string; title: string }>;
+  minimum?: number;
+  maximum?: number;
 }
 export type CanvasNodeMedia = "image" | "text" | "audio" | "video" | "model";
 
@@ -454,6 +485,8 @@ export interface ProjectCanvasPreset {
   pluginName: string;
   title: string;
   description?: string;
+  /** The plugin gives a picture of what it makes (GET …/plugin-canvas/presets/:publisher/:name/:preset/preview). */
+  preview?: true;
 }
 
 /** A preview device a project's plugin adds (GET /projects/:id/plugin-preview). */
@@ -506,12 +539,14 @@ export interface ProjectPluginChange {
   late?: boolean;
   /** Ran, but not recorded yet, so it can't be undone yet. */
   unrecorded?: boolean;
+  /** Made before the time the user cleared the project's file history from, so it can no longer be undone. */
+  cleared?: boolean;
 }
 
-/** A newer package where an installed plugin came from: npm's `latest`, or a new commit on its GitHub branch or tag. */
+/** A newer package where an installed plugin came from: the market's newest version, or a new commit on its GitHub branch or tag. */
 export interface PluginSourceUpdate {
   id: string;
-  /** The npm version, or for GitHub the commit, it would read. */
+  /** The market's version, or for GitHub the commit, it would read. */
   version?: string;
   commit?: string;
   /** Read and reviewed in the Add plugin dialog, like any package. */
@@ -554,20 +589,28 @@ export interface ProjectPluginItem {
   id: string;
   displayName: string;
   description: string;
-  /** The newest installed version that works in the project, which turning it on gives. */
+  /** The installed version, if available. */
   version: string;
   /** The version this project uses; absent while it is off here. */
   used?: string;
-  /** Installed versions that work in the project, newest first, to update or go back to. */
-  versions: string[];
   /** Provides the project's type, so it stays on. */
   providesType: boolean;
   /** On in every project it suits, as set on the Plugins page. */
   everyProject: boolean;
+  /** On here by itself, because the folder has the files its `activation` names, such as a Unity project's. */
+  detected?: true;
+  /** Has a command for the Game panel's `game.start` slot, as an engine's plugin does. */
+  startsGame?: true;
   icon?: PluginIcon;
   iconRevision?: string;
-  /** Why a plugin on here is not running. */
-  status?: "active" | "not-installed" | "version-not-installed" | "incompatible" | "disabled" | "not-applicable" | "needs-consent" | "needs-approval";
+  /** The project carries its own copy in `.ohmygame/plugins/`, used here in place of the installed one. */
+  copy?: true;
+  /** An installed version can be copied into the project, or over its copy. */
+  canCopy?: true;
+  /** Why a plugin on here is not running. `invalid` is a copy the app can't use; see `issues`. */
+  status?: "active" | "not-installed" | "incompatible" | "disabled" | "not-applicable" | "needs-consent" | "invalid";
+  /** What is wrong with an `invalid` copy. */
+  issues?: string[];
   /** What it asks to be allowed, such as `network:api.example.com`. */
   capabilities: string[];
   /** The person allowed what it asks for when it was installed. */

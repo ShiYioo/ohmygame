@@ -8,6 +8,7 @@ import type {
   ExtensionHostPlugin,
   PluginBuild,
   PluginConfigurationValues,
+  PluginModelsHostRequest,
   ProjectTypeHook,
 } from "../shared/extension-host-protocol.js";
 import type { CanvasNodeDefinition } from "../shared/canvas-plugin-nodes.js";
@@ -18,7 +19,7 @@ import {
   type ExtensionHosts,
   type ExtensionHostStatus,
 } from "./extension-hosts.js";
-import type { PluginIndex, PluginIndexEntry } from "./plugin-index.js";
+import { indexPluginPackage, type PluginIndex, type PluginIndexEntry } from "./plugin-index.js";
 import {
   projectFolderKey,
   type ProjectPlugins,
@@ -76,7 +77,8 @@ function hostPlugin(entry: PluginIndexEntry, dataFolder: string): ExtensionHostP
     root: entry.root,
     dataFolder,
     entry: manifest.entrypoints!.native!,
-    tools: (manifest.contributes?.tools ?? []).map((tool) => tool.name),
+    // A tool a panel answers is the page's, not native code's.
+    tools: (manifest.contributes?.tools ?? []).filter((tool) => !tool.panel).map((tool) => tool.name),
     // A canvas node's code, and an asset source's, are command handlers too.
     commands: [...new Set([
       ...(manifest.contributes?.commands ?? []).flatMap((command) =>
@@ -89,11 +91,13 @@ function hostPlugin(entry: PluginIndexEntry, dataFolder: string): ExtensionHostP
       (type) => type.id,
     ),
     game: manifest.capabilities?.game === true,
+    models: manifest.capabilities?.models === true,
+    panels: Boolean(manifest.contributes?.panels?.length),
     hooks: [...manifestHooks(manifest)],
   };
 }
 
-/** The host scope for calls that belong to no project, such as the Library's sources. */
+/** The host scope for calls that belong to no project, such as asset sources. */
 const APP_SCOPE = "app";
 /** Host scopes of Plugin Builder drafts, `draft:<workspace id>`; see `callDraft`. */
 export const DRAFT_SCOPE_PREFIX = "draft:";
@@ -103,6 +107,7 @@ export class NativePlugins {
   readonly #index: PluginIndex;
   readonly #resolve: (folder: string) => Promise<ProjectPlugins>;
   readonly #appPlugin: (id: string) => Promise<PluginIndexEntry | undefined>;
+  readonly #settingsPlugin: (id: string) => Promise<PluginIndexEntry | undefined>;
   readonly #hosts: ExtensionHosts;
 
   readonly #configuration:
@@ -115,6 +120,8 @@ export class NativePlugins {
   #disposed = false;
   readonly #persistent = new Map<string, { fingerprint: string; generation: number | undefined; release: () => void }>();
   readonly #retries = new Map<string, { count: number; after: number }>();
+  /** The fingerprint each plugin's app activation had when its Settings last ran it. */
+  readonly #settingsActivations = new Map<string, string>();
 
   readonly #dataFolder: (id: string) => string;
   readonly #configure?: (id: string, changes: Record<string, string | boolean | null>, expected: PluginConfigurationValues) => Promise<void>;
@@ -125,6 +132,8 @@ export class NativePlugins {
     resolve: (folder: string) => Promise<ProjectPlugins>;
     /** The version of a plugin that may run outside projects, if any: on, and allowed what it asks for. */
     appPlugin?: (id: string) => Promise<PluginIndexEntry | undefined>;
+    /** The version whose Settings status and actions may run: on, and allowed what it asks for, in any project. */
+    settingsPlugin?: (id: string) => Promise<PluginIndexEntry | undefined>;
     hosts: ExtensionHosts;
     /** The values a call carries for the plugin's `configuration`. */
     configuration?: (entry: PluginIndexEntry) => PluginConfigurationValues;
@@ -135,6 +144,7 @@ export class NativePlugins {
     this.#index = options.index;
     this.#resolve = options.resolve;
     this.#appPlugin = options.appPlugin ?? (async () => undefined);
+    this.#settingsPlugin = options.settingsPlugin ?? this.#appPlugin;
     this.#hosts = options.hosts;
     this.#configuration = options.configuration;
     this.#dataFolder = options.dataFolder;
@@ -183,7 +193,7 @@ export class NativePlugins {
 
   /** Only locally declared settings actions run here, in the persistent app activation. */
   async runSettingsCommand(id: string, command: string, locale: string) {
-    const { key, entry } = await this.#ready(APP_SCOPE, id);
+    const { key, entry } = await this.#ready(APP_SCOPE, id, true);
     const fingerprint = this.#fingerprint(entry);
     const initialConfiguration = this.#configuration?.(entry) ?? {};
     const view = pluginSettingsView(entry.manifest);
@@ -192,12 +202,16 @@ export class NativePlugins {
     const run = entry.manifest.contributes?.commands?.find((item) => item.id === command)?.run;
     if (!run || !("native" in run) || run.build || run.changesFiles !== false)
       throw unavailable("Settings actions must be native commands without project file changes or builds");
+    // A running activation started with other settings or grants starts again.
+    const previous = this.#settingsActivations.get(id);
+    if (previous !== undefined && previous !== fingerprint && !entry.manifest.capabilities?.sessions) await this.#hosts.deactivate(APP_SCOPE, id);
+    this.#settingsActivations.set(id, fingerprint);
     const value = await this.#hosts.invoke({
-      ...(await this.#call(key, entry, { folder: APP_SCOPE, input: { locale: locale === "zh-CN" ? "zh-CN" : "en" }, timeoutMs: 10_000 })),
+      ...(await this.#call(key, entry, { folder: APP_SCOPE, input: { locale: locale === "zh-CN" ? "zh-CN" : "en" }, timeoutMs: 10_000 }, true)),
       command: run.native,
     });
     // Also re-check grants/configuration after an asynchronous command completes.
-    const current = await this.#active(APP_SCOPE, id);
+    const current = await this.#active(APP_SCOPE, id, true);
     if (this.#fingerprint(current) !== fingerprint) throw unavailable("Plugin settings changed during the request");
     const status = readPluginSettingsStatus(value, view);
     const patch = (value as { configuration?: unknown }).configuration;
@@ -340,8 +354,16 @@ export class NativePlugins {
   /** Unloads app plugins turned off, no longer allowed, or moved to another version. */
   async #refreshApp(): Promise<void> {
     await Promise.all(Object.entries(this.#hosts.active(APP_SCOPE)).map(async ([id, plugin]) => {
-      const allowed = await this.#appPlugin(id).catch(() => undefined);
-      if (allowed?.version !== plugin.version) await this.#hosts.deactivate(APP_SCOPE, id);
+      const app = await this.#appPlugin(id).catch(() => undefined);
+      // A plugin on per project runs here for its Settings, and keeps what its
+      // actions started across unrelated changes; its own new version,
+      // settings or grants start it again.
+      const settings = app ? undefined : await this.#settingsPlugin(id).catch(() => undefined);
+      const kept = app ?? (settings && this.#fingerprint(settings) === this.#settingsActivations.get(id) ? settings : undefined);
+      if (kept?.version !== plugin.version) {
+        this.#settingsActivations.delete(id);
+        await this.#hosts.deactivate(APP_SCOPE, id);
+      }
     }));
   }
 
@@ -435,13 +457,29 @@ export class NativePlugins {
   async authorizeBrowserOpen(folder: string, plugin: string, signal?: AbortSignal): Promise<void> {
     await this.#active(folder, plugin);
     signal?.throwIfAborted();
+    this.#takeOpen(plugin, "pages");
+  }
+
+  /**
+   * Lets a plugin show one of its own panels, as long as it is on there, has
+   * that panel, and isn't opening too many pages and panels.
+   */
+  async authorizePanelOpen(folder: string, plugin: string, panel: string, signal?: AbortSignal): Promise<void> {
+    const entry = await this.#active(folder, plugin);
+    signal?.throwIfAborted();
+    if (!entry.manifest.contributes?.panels?.some((item) => item.id === panel)) throw unavailable(`${plugin} has no panel named ${panel}`);
+    this.#takeOpen(plugin, "panels");
+  }
+
+  /** Counts a page or panel a plugin opens, its pages' and native code's together, or refuses it. */
+  #takeOpen(plugin: string, what: "pages" | "panels"): void {
     const now = performance.now();
     const cutoff = now - PLUGIN_BROWSER_WINDOW_MS;
     for (const [id, times] of this.#browserOpens) {
       if (times.at(-1)! <= cutoff) this.#browserOpens.delete(id);
     }
     const recent = (this.#browserOpens.get(plugin) ?? []).filter((time) => time > cutoff);
-    if (recent.length >= PLUGIN_BROWSER_LIMIT) throw unavailable("This plugin is opening too many pages");
+    if (recent.length >= PLUGIN_BROWSER_LIMIT) throw unavailable(`This plugin is opening too many ${what}`);
     this.#browserOpens.set(plugin, [...recent, now]);
   }
 
@@ -549,6 +587,17 @@ export class NativePlugins {
     return createHash("sha256").update(JSON.stringify([entry.version, entry.root, entry.digest, this.#configuration?.(entry) ?? {}])).digest("hex");
   }
 
+  /** Answers plugins' `context.models`, once the plugin running is one that asks for `models`. */
+  serveModels(service: (plugin: string, folder: string | undefined, request: PluginModelsHostRequest, signal: AbortSignal) => Promise<unknown>): void {
+    this.#hosts.serveModels({ handle: async (caller, request, signal) => {
+      if (this.#disposed) throw unavailable("Plugins are stopping");
+      const entry = await this.#active(caller.scope, caller.plugin);
+      signal.throwIfAborted();
+      if (!entry.manifest.capabilities?.models) throw unavailable(`${caller.plugin} doesn't ask for the models capability`);
+      return service(caller.plugin, caller.project, request, signal);
+    } });
+  }
+
   serveSessions(service: { handle(plugin: string, request: PluginSessionRequest, signal: AbortSignal, authorize: () => Promise<void>): Promise<unknown> }): void {
     this.#hosts.serveSessions({ handle: async (caller, request, signal) => {
       const authorize = async () => {
@@ -566,7 +615,7 @@ export class NativePlugins {
     } });
   }
 
-  async #call(key: string, entry: PluginIndexEntry, options: PluginCallOptions) {
+  async #call(key: string, entry: PluginIndexEntry, options: PluginCallOptions, settings = false) {
     const fingerprint = this.#fingerprint(entry);
     const dataFolder = this.#dataFolder(entry.id);
     await mkdir(dataFolder, { recursive: true, mode: 0o700 });
@@ -584,7 +633,7 @@ export class NativePlugins {
       // Activation can take a while; the person may have revoked the plugin
       // or the project moved on meanwhile.
       check: async () => {
-        const now = await this.#active(key, entry.id);
+        const now = await this.#active(key, entry.id, settings);
         if (now.version !== entry.version || now.root !== entry.root || (key === APP_SCOPE && this.#fingerprint(now) !== fingerprint))
           throw unavailable(`${entry.id} changed while the call waited`);
       },
@@ -595,6 +644,7 @@ export class NativePlugins {
   async #ready(
     folder: string,
     id: string,
+    settings = false,
   ): Promise<{ key: string; entry: PluginIndexEntry }> {
     const key = folder === APP_SCOPE ? APP_SCOPE : await projectFolderKey(folder);
     // Before its code is loaded, the package must still be what was indexed;
@@ -602,18 +652,22 @@ export class NativePlugins {
     // move to another version while that runs, so the check repeats until
     // the version checked is the version the project uses.
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const entry = await this.#active(key, id);
+      const entry = await this.#active(key, id, settings);
       if (!entry.manifest.entrypoints?.native)
         throw unavailable(`${id} has no native code`);
       // Already loaded, or loading, from this very package: it was checked.
       const running = this.#hosts.active(key)[id];
       if (running?.version === entry.version && running.root === entry.root)
         return { key, entry };
-      if (!(await this.#index.verify(id, entry.version)))
+      // A project's own copy isn't in the index: it is read again and must match.
+      const same = entry.source === "project"
+        ? await indexPluginPackage(entry.root, { project: true }).then((result) => result.ok && result.entry.digest === entry.digest)
+        : await this.#index.verify(id, entry.version);
+      if (!same)
         throw unavailable(
           `${id} ${entry.version} changed on disk and is no longer a valid package`,
         );
-      const checked = await this.#active(key, id);
+      const checked = await this.#active(key, id, settings);
       if (checked.version === entry.version && checked.root === entry.root) {
         if (!checked.manifest.entrypoints?.native)
           throw unavailable(`${id} has no native code`);
@@ -623,9 +677,10 @@ export class NativePlugins {
     throw unavailable(`${id} kept changing while it was checked`);
   }
 
-  async #active(key: string, id: string): Promise<PluginIndexEntry> {
+  /** With `settings`, a plugin turned on per project may run its Settings commands outside projects too. */
+  async #active(key: string, id: string, settings = false): Promise<PluginIndexEntry> {
     if (key === APP_SCOPE) {
-      const entry = await this.#appPlugin(id);
+      const entry = await (settings ? this.#settingsPlugin : this.#appPlugin)(id);
       if (!entry) throw unavailable(`${id} is off, or not allowed what it asks for`);
       return entry;
     }

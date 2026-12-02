@@ -20,9 +20,27 @@ describe("unified composer context menu", () => {
     expect(composerContextItems(options)).toEqual(composerContextItems({ ...options, query: mentionQuery("/", 1) }));
   });
 
+  it("offers engines, then tools, but not model services or agents, which the model menu picks", () => {
+    const plugin = (name: string, roles: Array<"engines" | "agents" | "models" | "tools">) => ({ id: `local/${name}`, name, displayName: name, description: name, marketplaceId: "local", marketplaceDisplayName: "Local", roles });
+    const capabilities = { plugins: [plugin("art", ["tools"]), plugin("cli", ["agents"]), plugin("engine", ["engines"]), plugin("gateway", ["models"]), plugin("sprites", ["models", "tools"])], skills: [] };
+    expect(composerContextItems({ ...options, capabilities, query: mentionQuery("@", 1) }).map(({ id, section }) => `${section} ${id}`))
+      .toEqual(["Engines plugin:local/engine", "Tools plugin:local/art", "Tools plugin:local/sprites"]);
+    expect(i18next.t("contextMenu.section.Tools")).toBe("Tools");
+  });
+
   it("searches skills alongside plugins", () => {
     expect(composerContextItems({ ...options, query: mentionQuery("@design", 7) }).map((item) => item.id)).toEqual(["skill:game-design"]);
     expect(composerContextItems({ ...options, query: mentionQuery("@unknown", 8) })).toEqual([]);
+  });
+
+  it("lists the project's own skills first, in their own section", () => {
+    const capabilities = { ...options.capabilities, skills: [...options.capabilities.skills, { name: "start", displayName: "Studio setup", description: "Begin here", fromProject: true as const }] };
+    expect(composerContextItems({ ...options, capabilities, query: mentionQuery("/", 1) }).map(({ id, section }) => `${section} ${id}`))
+      .toEqual(["Commands plan", "Project skill:start", "Skills skill:game-design"]);
+    expect(composerContextItems({ ...options, capabilities, query: mentionQuery("@", 1) }).map((item) => item.id))
+      .toEqual(["skill:start", "plugin:images", "skill:game-design"]);
+    expect(composerContextItems({ ...options, capabilities, query: mentionQuery("$studio", 7) }))
+      .toEqual([expect.objectContaining({ id: "skill:start", label: "Studio setup", mention: { type: "skill", value: expect.objectContaining({ name: "start" }) } })]);
   });
 
   it("offers plan commands and skills from a leading slash query", () => {

@@ -8,7 +8,7 @@ import type { CommunityProfile } from "../src/shared/publish-v1.js";
 
 const mocks = vi.hoisted(() => ({
   auth: {
-    state: { status: "signed-in", user: { id: "creator" } },
+    state: { status: "signed-in", user: { id: "creator", name: "creator" } },
     requestAccessToken: vi.fn(async () => "token"),
     currentAccessToken: vi.fn(async () => undefined),
   },
@@ -45,10 +45,14 @@ vi.doMock(path.resolve("src/renderer/api.ts"), () => ({
   publishProject: mocks.publish,
   getProjectCover: async () => undefined,
   getProjectCoverState: async () => ({ mode: "auto" }),
+  getPublishContents: async () => ({ source: "pending", bytes: 0, files: 0, folders: [], largest: [] }),
   ApiError: class extends Error {},
   setCommunityLike: mocks.like,
   listExploreGames: mocks.games,
   getExploreGame: mocks.detail,
+  getCommunityComments: async () => ({ comments: [] }),
+  addCommunityComment: async () => { throw new Error("not used"); },
+  deleteCommunityComment: async () => undefined,
 }));
 const { DesktopWindowFrame } = await import("../src/renderer/desktop-window-frame.js");
 const { CommunityProfilePage } =
@@ -80,7 +84,7 @@ beforeEach(() => {
   vi.stubGlobal("IntersectionObserver", undefined);
   vi.clearAllMocks();
   resetCommunityCache();
-  mocks.auth.state = { status: "signed-in", user: { id: "creator" } };
+  mocks.auth.state = { status: "signed-in", user: { id: "creator", name: "creator" } };
   mocks.own.mockResolvedValue(structuredClone(profile));
   mocks.public.mockResolvedValue({
     ...profile,
@@ -146,6 +150,7 @@ function displayedGames() {
   );
 }
 
+/** The game page, which starts its game when it opens. */
 async function renderPlayer(gameId = "listed") {
   await act(async () =>
     root.render(
@@ -199,12 +204,14 @@ describe("game detail management", () => {
     const open = vi.fn();
     await render(open);
     expect(displayedGames()).toEqual(["Hidden game", "Public game"]);
+    // One creator's page searches only their games.
+    expect(container.querySelector<HTMLInputElement>('input[type="search"], .ui-search-input input')?.placeholder).toBe("Search games");
     expect(container.querySelector(".community-card-actions")).toBeNull();
     expect(container.textContent).not.toContain(
       "Unpublishing stops deployment",
     );
     expect(mocks.projects).not.toHaveBeenCalled();
-    await click("Play Public game");
+    await act(async () => [...container.querySelectorAll<HTMLButtonElement>(".community-card-open")].find((card) => card.textContent === "Public game")!.click());
     expect(open).toHaveBeenCalledWith("listed");
   });
 
@@ -231,13 +238,13 @@ describe("game detail management", () => {
   });
 
   it("hides management from other users and signed-out visitors", async () => {
-    mocks.auth.state = { status: "signed-in", user: { id: "viewer" } };
+    mocks.auth.state = { status: "signed-in", user: { id: "viewer", name: "viewer" } };
     await renderPlayer();
     expect(container.querySelector("iframe")).not.toBeNull();
     expect(
       container.querySelector('[aria-label="More game actions"]'),
     ).toBeNull();
-    mocks.auth.state = { status: "signed-out", user: { id: "viewer" } };
+    mocks.auth.state = { status: "signed-out", user: { id: "viewer", name: "viewer" } };
     await renderPlayer();
     expect(
       container.querySelector('[aria-label="More game actions"]'),
@@ -451,7 +458,7 @@ describe("game detail management", () => {
     await renderPlayer();
     await chooseUnpublish();
     await click("Confirm unpublish");
-    mocks.auth.state = { status: "signed-out", user: { id: "creator" } };
+    mocks.auth.state = { status: "signed-out", user: { id: "creator", name: "creator" } };
     await renderPlayer();
     await act(async () => reject(new Error("Old account error")));
     expect(container.textContent).not.toContain("Old account error");
@@ -471,7 +478,7 @@ describe("creator profile", () => {
       }),
     );
     await render();
-    mocks.auth.state = { status: "signed-out", user: { id: "creator" } };
+    mocks.auth.state = { status: "signed-out", user: { id: "creator", name: "creator" } };
     await render();
     await act(async () => resolve(profile));
     expect(mocks.public).toHaveBeenCalledWith("creator", undefined);
@@ -483,7 +490,7 @@ describe("creator profile", () => {
   });
 
   it("updates the public profile total and sort order from a card like", async () => {
-    mocks.auth.state = { status: "signed-in", user: { id: "viewer" } };
+    mocks.auth.state = { status: "signed-in", user: { id: "viewer", name: "viewer" } };
     mocks.public.mockResolvedValue({
       ...profile,
       games: [
@@ -513,7 +520,7 @@ describe("creator profile", () => {
   });
 
   it("keeps a completed like when an older profile refresh returns", async () => {
-    mocks.auth.state = { status: "signed-in", user: { id: "viewer" } };
+    mocks.auth.state = { status: "signed-in", user: { id: "viewer", name: "viewer" } };
     await render();
     let resolve!: (value: CommunityProfile) => void;
     mocks.public.mockReturnValueOnce(
@@ -535,7 +542,7 @@ describe("creator profile", () => {
   });
 
   it("likes public profile cards anonymously without opening sign-in", async () => {
-    mocks.auth.state = { status: "signed-out", user: { id: "viewer" } };
+    mocks.auth.state = { status: "signed-out", user: { id: "viewer", name: "viewer" } };
     await render();
     await click("Like Public game");
     expect(mocks.like).toHaveBeenCalledWith("listed", undefined, true);
@@ -570,6 +577,8 @@ describe("Community card interactions", () => {
     const head = container.querySelector(".community-page-head")!;
     expect([...head.querySelectorAll("button")].map((button) => button.textContent)).toEqual(["My games"]);
     expect(head.querySelector('[aria-label="Refresh"]')).toBeNull();
+    // The community searches games and creators; a profile, only its games.
+    expect(head.querySelector("input")?.placeholder).toBe("Games or creators");
   });
 
   it("reloads the list when the window comes back after a minute, not sooner", async () => {
@@ -601,7 +610,7 @@ describe("Community card interactions", () => {
   });
 
   it("preserves an anonymous like against a delayed list refresh", async () => {
-    mocks.auth.state = { status: "signed-out", user: { id: "viewer" } };
+    mocks.auth.state = { status: "signed-out", user: { id: "viewer", name: "viewer" } };
     await renderGames();
     let resolveLoad!: (value: CommunityProfile["games"]) => void;
     let resolveLike!: (value: {
@@ -697,7 +706,7 @@ describe("Community loading", () => {
   });
 
   it("shows the list seen before at once, with its filters, and refreshes it behind", async () => {
-    mocks.auth.state = { status: "signed-in", user: { id: "viewer" } };
+    mocks.auth.state = { status: "signed-in", user: { id: "viewer", name: "viewer" } };
     await renderGames();
     await click("Like Public game");
     await sortByLikes();
@@ -726,7 +735,7 @@ describe("Community loading", () => {
     let resolve!: (game: CommunityProfile["games"][number]) => void;
     mocks.detail.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
     await renderPlayer();
-    const player = container.querySelector(".community-player")!;
+    const player = container.querySelector(".community-player-stage")!;
     expect(container.querySelector("iframe")).toBeNull();
     expect(player.getAttribute("aria-busy")).toBe("true");
     expect(player.querySelector(".community-loader")).not.toBeNull();
@@ -738,7 +747,7 @@ describe("Community loading", () => {
   });
 
   it("keeps a kept profile's total in step with a like made on the game page", async () => {
-    mocks.auth.state = { status: "signed-in", user: { id: "viewer" } };
+    mocks.auth.state = { status: "signed-in", user: { id: "viewer", name: "viewer" } };
     await render();
     mocks.detail.mockResolvedValueOnce({ ...profile.games[0], playUrl: "about:blank", stats: { viewCount: 3, likeCount: 5 } });
     await renderPlayer();
@@ -769,10 +778,78 @@ describe("Community loading", () => {
     await render();
     expect(displayedGames()).toContain("Hidden game");
     await act(async () => root.render(<></>));
-    mocks.auth.state = { status: "signed-out", user: { id: "creator" } };
+    mocks.auth.state = { status: "signed-out", user: { id: "creator", name: "creator" } };
     mocks.public.mockReturnValueOnce(pending());
     await render();
     expect(container.textContent).not.toContain("Hidden game");
     expect(container.querySelector('[aria-label="Loading profile"]')).not.toBeNull();
+  });
+});
+
+describe("Community player", () => {
+  function button(text: string) {
+    return [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (element) => element.textContent === text || element.getAttribute("aria-label") === text,
+    );
+  }
+
+  it("starts the game as its page opens, with share and fullscreen beside its stats", async () => {
+    const open = vi.fn();
+    await act(async () => root.render(<GamesPage onNavigate={() => undefined} onOhMyGame={open} />));
+    // The list has no heading of its own, and a card has no Play: it opens the game's page.
+    expect(container.querySelector(".community-section-head h2")).toBeNull();
+    expect(container.querySelector(".community-card-play")).toBeNull();
+    await act(async () => [...container.querySelectorAll<HTMLButtonElement>(".community-card-open")].find((card) => card.textContent === "Public game")!.click());
+    expect(open).toHaveBeenCalledWith("listed");
+    await renderPlayer("listed");
+    expect(container.querySelector("iframe")?.getAttribute("src")).toBe("about:blank");
+    expect(button("Start game")).toBeUndefined();
+    // No bar under the player; outside the desktop app there is no window of its own.
+    expect(container.querySelector(".community-player-bar")).toBeNull();
+    expect(button("Play in a new window")).toBeUndefined();
+    const actions = container.querySelector(".community-game-actions")!;
+    // Reloading the app starts the game again, so there is no Restart of its own.
+    expect(actions.querySelector('[aria-label="Restart"]')).toBeNull();
+    expect(actions.querySelector('[aria-label="Share"]')).not.toBeNull();
+    expect(actions.querySelector('[aria-label="Fullscreen (F)"]')).not.toBeNull();
+  });
+
+  it("moves the game to a desktop window of its own and back", async () => {
+    let changed: ((gameId: string, open: boolean) => void) | undefined;
+    let open = false;
+    const gameWindow = {
+      open: vi.fn(async (id: string) => { open = true; changed?.(id, open); return true; }),
+      isOpen: vi.fn(async () => open),
+      close: vi.fn(async () => true),
+      onChange: (listener: typeof changed) => { changed = listener; return () => { changed = undefined; }; },
+    };
+    const desktop = window.ohMyGameDesktop;
+    window.ohMyGameDesktop = { ...desktop, communityGameWindow: gameWindow } as typeof window.ohMyGameDesktop;
+    try {
+      await act(async () => root.render(<GamesPage onNavigate={() => undefined} onOhMyGame={() => undefined} />));
+      await act(async () => [...container.querySelectorAll<HTMLButtonElement>(".community-card-open")].find((card) => card.textContent === "Public game")!.click());
+      await renderPlayer("listed");
+      await act(async () => button("Play in a new window")!.click());
+      expect(gameWindow.open).toHaveBeenCalledWith("listed", expect.any(String), "Public game");
+      // The page stops its copy while the window plays.
+      expect(container.querySelector("iframe")).toBeNull();
+      await act(async () => root.render(null));
+      await renderPlayer("listed");
+      expect(container.querySelector("iframe")).toBeNull();
+      await act(async () => button("Go to window")!.click());
+      expect(gameWindow.open).toHaveBeenCalledTimes(2);
+      await act(async () => button("Play here")!.click());
+      expect(gameWindow.close).toHaveBeenCalledWith("listed");
+      expect(container.querySelector("iframe")).toBeNull();
+      await act(async () => changed?.("listed", false));
+      expect(container.querySelector("iframe")).not.toBeNull();
+      // Closing the window brings the game back too.
+      await act(async () => button("Play in a new window")!.click());
+      expect(container.querySelector("iframe")).toBeNull();
+      await act(async () => changed?.("listed", false));
+      expect(container.querySelector("iframe")).not.toBeNull();
+    } finally {
+      window.ohMyGameDesktop = desktop;
+    }
   });
 });

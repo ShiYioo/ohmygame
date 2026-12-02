@@ -1,34 +1,33 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { parsePluginJson, PLUGIN_JSON_MAX_BYTES } from "../shared/plugin-json.js";
 import { PROJECT_TYPE_IDS, type ProjectType } from "../shared/contracts.js";
-import { isNewerPluginVersion, PLUGIN_CONTRIBUTIONS, PLUGIN_NPM_REGISTRIES, type MarketBlock, type MarketPlugin, type PluginContribution, type PluginMarketListing, type PluginSourceUpdate, type PluginUninstallPreview, type StorePlugin, type StorePluginConfiguration } from "../shared/plugins.js";
+import { isNewerPluginVersion, isOfficialRepository, OHMYGAME_GITHUB_OWNER, releaseJoins, type MarketBlock, type MarketPlugin, type PluginMarketListing, type PluginSourceUpdate, type PluginUninstallPreview, type StorePlugin, type StorePluginConfiguration } from "../shared/plugins.js";
 import { appWidePluginSuits, PLUGIN_PROJECT_KINDS, pluginAppliesTo } from "../shared/project-runtime.js";
 import { PERSONAL_PUBLISHER } from "../shared/plugin-manifest.js";
 import { openPluginBuilder } from "./plugin-builder-navigation.js";
-import { exportStorePlugin, readPluginScreenshotImage, readPluginUninstall, readPluginUsage, readStorePluginConfiguration, restartStorePlugin, saveStorePluginConfiguration, setStorePluginEveryProject, uninstallStorePlugin } from "./api.js";
-import { appliesToLabels, categoryLabel, isOfficialPlugin, PluginKeywords, PluginScreenshots } from "./plugin-catalog.js";
+import { exportStorePlugin, readPluginScreenshotImage, readPluginUninstall, readStorePluginConfiguration, restartStorePlugin, saveStorePluginConfiguration, setStorePluginEveryProject, uninstallStorePlugin } from "./api.js";
+import { appliesToLabels, categoryLabel, isOfficialPlugin, PluginKeywords, pluginPublisherName, PluginScreenshots, repositoryLabel } from "./plugin-catalog.js";
 import { PluginMarks } from "./plugin-marks.js";
 import { formatBytes } from "./format-bytes.js";
 import { t } from "./i18n.js";
 import { PluginAddsList, pluginAddRows, PluginHead } from "./plugin-summary.js";
-import { CircleHelp, ExternalLink, FolderOpen, Play, RefreshCw, Upload, WandSparkles } from "./icons.js";
+import { CircleHelp, ExternalLink, FileText, FolderOpen, FolderWithFiles, MoreHorizontal, Spinner, Play, RefreshCw, Share2, Trash2, Upload, WandSparkles } from "./icons.js";
 import { PluginGlyph } from "./plugin-icons.js";
 import { SkillSection } from "./plugin-skills.js";
 import { PluginCapabilityList } from "./plugin-consent-dialog.js";
 import { PluginLogDialog } from "./plugin-log.js";
 import { PluginToolAccess } from "./plugin-tool-access.js";
+import { PluginMcpServers } from "./plugin-mcp-servers.js";
 import { PluginSettingsActions } from "./plugin-settings-actions.js";
 import { PluginProviderList, usePluginProviders } from "./models-settings.js";
 import { usePluginTry, type TryPlugin } from "./plugin-try.js";
-import { projectTypeLabel } from "./project-types.js";
-import { Alert, Button, Checkbox, Dialog, Field, Input, Skeleton, Switch, Tabs } from "./ui/index.js";
+import { Alert, Button, Checkbox, Dialog, DropdownMenu, Field, IconButton, Input, Skeleton, Switch, Tabs, useContextMenu, type MenuEntry } from "./ui/index.js";
+import { PluginPublishDialog } from "./plugin-publish.js";
 
 // Plugins on the Plugins page. They are installed for the app; here each
 // one is turned on or off for every project it suits, and a project's
 // Plugins sheet can still switch it there. A plugin's page also gets the
 // person's consent, takes its settings, stops it everywhere and uninstalls.
-// Several versions can be installed side by side, since a project can pin
-// its own.
 
 /** An installed plugin: its newest version, and every version installed. */
 export interface StorePluginGroup {
@@ -82,20 +81,17 @@ export function SessionBackgroundPrompt() {
   </section>;
 }
 /**
- * OhMyGame's own: bundled with the app, or from its npm scope. A folder in
- * development may use the publisher too, so it isn't.
+ * OhMyGame's own: bundled with the app, from its npm scope, or released on
+ * WhiteTowerAI's GitHub. A folder in development may use the publisher too,
+ * so it isn't.
  */
 const isOfficialStorePlugin = (plugin: StorePlugin) =>
-  isOfficialPlugin(plugin.id) && (plugin.bundled || plugin.preinstalled || plugin.origin?.type === "npm");
+  isOfficialPlugin(plugin.id) && (plugin.bundled || plugin.preinstalled || plugin.origin?.type === "npm"
+    || (plugin.origin?.type === "github" && isOfficialRepository(plugin.origin.repository)));
 
 export function storePluginSearchText(plugin: StorePlugin): string {
-  return [plugin.displayName, plugin.description, plugin.id, ...(plugin.keywords ?? []), ...plugin.adds.modelProviders, ...plugin.adds.agents].join(" ").toLowerCase();
-}
-
-/** What a plugin adds, for the browse page's filter. */
-export function storePluginContributions({ adds }: StorePlugin): PluginContribution[] {
-  return PLUGIN_CONTRIBUTIONS.filter((kind) =>
-    kind === "projectType" ? adds.projectTypes.length > 0 : kind === "skills" ? adds.skills > 0 : kind === "mcp" ? adds.mcpServers.length > 0 : false);
+  return [plugin.displayName, plugin.description, plugin.id, ...(plugin.keywords ?? []),
+    ...plugin.adds.modelProviders, ...plugin.adds.agents, ...plugin.skills.map(({ name }) => name)].join(" ").toLowerCase();
 }
 
 /** The app's project types a plugin's `appliesTo` names. */
@@ -166,105 +162,160 @@ function StoreTile({ plugin, large = false }: { plugin: StorePlugin; large?: boo
   return <span className={`plugin-tile${large ? " plugin-tile-large" : ""}`}><PluginGlyph plugin={plugin} name={plugin.displayName} size={large ? 40 : 24} /></span>;
 }
 
-/** A newer version on the market. Only for a plugin added from npm or npmmirror: from anywhere else it couldn't join. */
+/**
+ * A newer version on the market. Only for a plugin released from the same
+ * repository (or OhMyGame's own from npm): from anywhere else it couldn't
+ * join. One added from a GitHub branch updates from that branch.
+ */
 export function marketUpdate(plugin: StorePlugin, market: PluginMarketListing | undefined): MarketPlugin | undefined {
-  if (plugin.origin?.type !== "npm" || !(PLUGIN_NPM_REGISTRIES as readonly string[]).includes(plugin.origin.registry)) return undefined;
+  const origin = plugin.origin;
+  if (origin?.type !== "npm" && (origin?.type !== "github" || origin.release === undefined)) return undefined;
   const listed = market?.plugins.find((item) => item.id === plugin.id);
-  return listed && isNewerPluginVersion(listed.version, plugin.version) ? listed : undefined;
+  const repository = listed?.repository?.replace(/^https:\/\/github\.com\//, "");
+  return listed && repository && releaseJoins(origin, repository) && isNewerPluginVersion(listed.version, plugin.version) ? listed : undefined;
 }
 
 /** A newer package where it came from, when the market doesn't offer one: it updates through the same review. */
 export function sourceUpdate(plugin: StorePlugin, market: PluginMarketListing | undefined, updates: readonly PluginSourceUpdate[] | undefined): PluginSourceUpdate | undefined {
-  return marketUpdate(plugin, market) ? undefined : updates?.find((update) => update.id === plugin.id);
+  if (marketUpdate(plugin, market)) return undefined;
+  const update = updates?.find((item) => item.id === plugin.id);
+  // Checked before it was updated: until the next check, one already installed isn't offered.
+  if (update?.version) return isNewerPluginVersion(update.version, plugin.version) ? update : undefined;
+  return update?.commit && plugin.origin?.type === "github" && update.commit === plugin.origin.commit ? undefined : update;
 }
 
 /** The installed versions the maintainers blocked. */
 export function marketBlocks(versions: StorePlugin[], market: PluginMarketListing | undefined): MarketBlock[] {
-  return versions.flatMap(({ origin }) => {
-    if (origin?.type !== "npm") return [];
-    const block = market?.blocked.find((item) => item.package === origin.package && item.version === origin.version);
+  return versions.flatMap(({ id, origin, version }) => {
+    if (origin?.type !== "npm" && origin?.type !== "github") return [];
+    const block = market?.blocked.find((item) => item.version === version && (item.id ? item.id === id : releaseJoins(origin, item.repository)));
     return block ? [block] : [];
   });
 }
 
-/** What a market plugin adds, for the browse page's filter. */
-export function marketContributions({ adds }: MarketPlugin): PluginContribution[] {
-  const counts: Partial<Record<PluginContribution, number | undefined>> = { projectType: adds.projectTypes, skills: adds.skills, mcp: adds.mcpServers };
-  return PLUGIN_CONTRIBUTIONS.filter((kind) => (counts[kind] ?? 0) > 0);
-}
-
-function StoreTags({ plugin }: { plugin: StorePlugin }): ReactNode {
-  const { adds } = plugin;
-  return <>
-    {suitedProjectTypes(plugin).map((type) => <span key={type} className="plugins-tag">{projectTypeLabel(type)}</span>)}
-    {adds.projectTypes.map((type) => <span key={`type:${type}`} className="plugins-tag">{type}</span>)}
-    {adds.skills ? <span className="plugins-tag">{t("plugins.skillCount", { count: adds.skills })}</span> : null}
-    {adds.tools ? <span className="plugins-tag">{t("pluginStore.toolCount", { count: adds.tools })}</span> : null}
-    {adds.panels.length ? <span className="plugins-tag">{t("pluginStore.panelCount", { count: adds.panels.length })}</span> : null}
-    {adds.mcpServers.length ? <span className="plugins-tag">{t("plugins.contributions.mcp")}</span> : null}
-  </>;
-}
-
-export function StorePluginCard({ group, market, updates, disabled, onToggle, onOpen }: {
+export function StorePluginRow({ group, market, updates, selected, showEveryProject = false, updating = false, updateDisabled = false, menu, onUpdate, onOpen }: {
   group: StorePluginGroup;
+  /** Its right-click menu. */
+  menu?: readonly MenuEntry[];
   market?: PluginMarketListing | undefined;
-  /** Newer packages where installed plugins came from. */
   updates?: readonly PluginSourceUpdate[] | undefined;
-  disabled: boolean;
-  /** Turns it on or off in every project. */
-  onToggle: (on: boolean) => void;
+  selected: boolean;
+  showEveryProject?: boolean;
+  updating?: boolean;
+  updateDisabled?: boolean;
+  onUpdate: () => void;
   onOpen: () => void;
 }): ReactNode {
   const { plugin } = group;
+  const nameId = useId();
+  const metadataId = useId();
+  // As in Discover: whose it is when it isn't OhMyGame's or the person's own, otherwise what it does.
+  const publisher = isOfficialStorePlugin(plugin) || plugin.id.startsWith(`${PERSONAL_PUBLISHER}/`) ? undefined : pluginPublisherName(plugin.id);
+  const fact = publisher ? `${t("pluginCatalog.community")} · ${publisher}` : undefined;
   const enabled = storePluginEnabled(plugin);
-  return <article className={`plugin-card${enabled ? "" : " is-off"}`}>
-    <button className="plugin-card-link" type="button" onClick={onOpen}>
+  const listed = marketUpdate(plugin, market);
+  const fromSource = listed ? undefined : sourceUpdate(plugin, market, updates);
+  const hasUpdate = Boolean(listed || fromSource);
+  const updateTitle = listed
+    ? t("pluginStore.updateTo", { version: listed.version })
+    : fromSource?.version
+      ? t("pluginStore.updateTo", { version: fromSource.version })
+      : fromSource?.commit
+        ? t("pluginStore.updateToCommit", { commit: fromSource.commit.slice(0, 7) })
+        : undefined;
+  const context = useContextMenu(menu ?? [], { disabled: !menu });
+  // The menu sits beside the row, so a click in it doesn't reach the row's handlers.
+  return <><li className="installed-plugin-row" onContextMenu={context.onContextMenu}>
+    <button className="installed-plugin-open" type="button" aria-current={selected ? "true" : undefined}
+      aria-labelledby={nameId} aria-describedby={metadataId} onClick={onOpen}>
       <StoreTile plugin={plugin} />
-      <span className="plugin-card-text">
-        <strong>
-          <span className="plugin-card-name">{plugin.displayName}</span>
-          <PluginMarks official={isOfficialStorePlugin(plugin)} marks={[
-            plugin.beta && "beta",
-            plugin.origin?.type === "development" && (plugin.developmentError ? "development-error" : "development"),
-            !enabled && "off",
+      <span className="installed-plugin-label">
+        <span id={nameId} className="installed-plugin-title">
+          <span className="installed-plugin-identity">
+            <span className="installed-plugin-name" title={plugin.displayName}>{plugin.displayName}</span>
+          </span>
+          <PluginMarks marks={[
+            showEveryProject && enabled && "every-project",
+            marketBlocks(group.versions, market).length > 0 && "blocked",
             enabled && plugin.quarantined && "stopped",
-            marketBlocks(group.versions, market).length ? "blocked" : (marketUpdate(plugin, market) || sourceUpdate(plugin, market, updates)) && "update",
+            Boolean(plugin.developmentError) && "development-error",
+            !enabled && "off",
           ]} />
-        </strong>
-        <small>{plugin.description}</small>
-        <span className="plugins-meta">
-          <span>{plugin.everyProject ? t("plugins.scopeEveryProject") : t("plugins.scopeSomeProjects")}</span>
-          <StoreTags plugin={plugin} />
         </span>
+        <span id={metadataId} className="installed-plugin-meta"><span className="discover-row-text">{fact ?? plugin.description}</span></span>
       </span>
     </button>
-    {/* Its switch for every project; a project's Plugins sheet switches it there. One stopped from its page has none. */}
-    {enabled ? <Switch size="sm" checked={plugin.everyProject} disabled={disabled}
-      label={t("plugins.everyProjectSwitch", { name: plugin.displayName })} onChange={onToggle} /> : null}
-  </article>;
+    {hasUpdate ? <Button size="sm" variant="ghost" disabled={updating || updateDisabled} aria-busy={updating || undefined}
+      aria-label={t("pluginStore.updateName", { name: plugin.displayName })} title={updateTitle}
+      icon={updating ? <Spinner size="sm" /> : <RefreshCw size="sm" />}
+      onClick={onUpdate}>{t("pluginStore.update")}</Button> : null}
+  </li>{context.menu}</>;
 }
 
-/** One of a plugin's Skills, on the page that lists every plugin's; opens the plugin. */
-export function StoreSkillCard({ plugin, skill, onOpen }: { plugin: StorePlugin; skill: StorePlugin["skills"][number]; onOpen: () => void }): ReactNode {
-  return <article className={`plugin-card${storePluginEnabled(plugin) ? "" : " is-off"}`}>
-    <button type="button" className="plugin-card-link" onClick={onOpen}>
-      <StoreTile plugin={plugin} />
-      <span className="plugin-card-text">
-        <strong className="plugins-mono">{skill.name}</strong>
-        <small>{skill.description}</small>
-        <small>{t("plugins.fromPlugin", { name: plugin.displayName })}</small>
-      </span>
-    </button>
-  </article>;
+/**
+ * The installed list's right-click menu: a plugin's update and what its page
+ * manages, with the log and uninstall dialogs they open.
+ */
+export function useInstalledPluginMenu({ market, updates, everyProject, busy = false, onUpdate, onChanged, onRemoved }: {
+  market?: PluginMarketListing | undefined;
+  updates?: readonly PluginSourceUpdate[] | undefined;
+  everyProject: ReturnType<typeof useEveryProjectSwitch>;
+  /** Updating, adding or removing a plugin is under way. */
+  busy?: boolean;
+  onUpdate: (plugin: StorePlugin) => void;
+  /** The store changed; reload it. */
+  onChanged: () => Promise<void>;
+  /** Its last version was uninstalled. */
+  onRemoved: (pluginId: string) => void;
+}): { menuFor: (group: StorePluginGroup) => MenuEntry[]; dialogs: ReactNode; error?: string } {
+  const [log, setLog] = useState<StorePlugin>();
+  const [removing, setRemoving] = useState<{ plugin: StorePlugin; version: StorePlugin; last: boolean }>();
+  const [error, setError] = useState<string>();
+  const run = (work: () => Promise<unknown> | undefined) => {
+    setError(undefined);
+    void Promise.resolve(work()).catch((cause: unknown) => setError(message(cause)));
+  };
+  const menuFor = ({ plugin, versions }: StorePluginGroup): MenuEntry[] => {
+    const personal = plugin.id.startsWith(`${PERSONAL_PUBLISHER}/`);
+    // One version to remove takes the dialog here; several are chosen on its page.
+    const removable = versions.filter((version) => !version.bundled);
+    const hasUpdate = Boolean(marketUpdate(plugin, market) || sourceUpdate(plugin, market, updates));
+    const desktop = typeof window === "undefined" ? undefined : window.ohMyGameDesktop;
+    return [
+      ...(hasUpdate ? [{ label: t("pluginStore.update"), icon: <RefreshCw size="sm" />, disabled: busy, onSelect: () => onUpdate(plugin) }] : []),
+      ...(storePluginEnabled(plugin) ? [{ label: t("plugins.scopeEveryProject"), icon: <FolderWithFiles size="sm" />, checked: plugin.everyProject, disabled: busy || Boolean(everyProject.busy), onSelect: () => everyProject.toggle(plugin, !plugin.everyProject) }] : []),
+      { label: t("pluginLog.viewLog"), icon: <FileText size="sm" />, onSelect: () => setLog(plugin) },
+      ...(personal ? [{ label: t("plugins.editWithAi"), icon: <WandSparkles size="sm" />, onSelect: () => run(() => openPluginBuilder(plugin.id)) }] : []),
+      ...(desktop && !plugin.bundled ? [{ label: t("plugins.openFolder"), icon: <FolderOpen size="sm" />, onSelect: () => run(() => desktop.browsePluginDirectory(plugin.id)) }] : []),
+      ...(removable.length === 1 ? ["separator" as const, { label: t("pluginStore.uninstall"), icon: <Trash2 size="sm" />, danger: true, disabled: busy, onSelect: () => setRemoving({ plugin, version: removable[0]!, last: versions.length === 1 }) }] : []),
+    ];
+  };
+  const dialogs = <>
+    {log ? <PluginLogDialog plugin={log.id} displayName={log.displayName} onClose={() => setLog(undefined)} onChanged={() => void onChanged()} /> : null}
+    {removing ? <UninstallDialog plugin={removing.plugin} version={removing.version} onCancel={() => setRemoving(undefined)} onUninstall={(keepData) => {
+      const { plugin, version, last } = removing;
+      setRemoving(undefined);
+      run(async () => {
+        await uninstallStorePlugin(plugin.id, version.version, { keepData });
+        await onChanged();
+        if (last) onRemoved(plugin.id);
+      });
+    }} /> : null}
+  </>;
+  return { menuFor, dialogs, ...(error ? { error } : {}) };
 }
 
 type StoreDetailTab = "about" | "skills" | "settings";
 
-export function StorePluginDetail({ group, market, updates, onUpdate, onUpdateSource, onAddAgain, onChanged, onRemoved, onTry, onSearch, safeMode = false }: {
+export function StorePluginDetail({ group, openOn, market, updates, onUpdate, onUpdateSource, onAddAgain, onChanged, onRemoved, onTry, onSearch, everyProject, safeMode = false, installDisabled = false }: {
   group: StorePluginGroup;
+  /** Opens on Settings, as for a plugin just added that needs a key. */
+  openOn?: "settings" | undefined;
   safeMode?: boolean;
   market?: PluginMarketListing | undefined;
   updates?: readonly PluginSourceUpdate[] | undefined;
+  installDisabled?: boolean;
+  everyProject: ReturnType<typeof useEveryProjectSwitch>;
   /** Reviews a newer version from the market. */
   onUpdate?: (listed: MarketPlugin) => void;
   /** Reviews a newer package from where it came from. */
@@ -286,24 +337,14 @@ export function StorePluginDetail({ group, market, updates, onUpdate, onUpdateSo
   const [error, setError] = useState<string>();
   const [removing, setRemoving] = useState<StorePlugin>();
   const [exporting, setExporting] = useState(false);
+  const [publishing, setPublishing] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
-  const [selectedTab, setTab] = useState<StoreDetailTab>("about");
+  const [selectedTab, setTab] = useState<StoreDetailTab>(openOn ?? "about");
   const enabled = storePluginEnabled(plugin);
   const update = marketUpdate(plugin, market);
   const fromSource = sourceUpdate(plugin, market, updates);
   const blocks = marketBlocks(versions, market);
-  // Versions some project uses; an older one none uses can go.
-  const [usage, setUsage] = useState<Record<string, string[]>>();
-  const versionKey = versions.map((version) => version.version).join(",");
-  useEffect(() => {
-    if (versions.length < 2) return;
-    let active = true;
-    void readPluginUsage(plugin.id).then((value) => { if (active) setUsage(value); }, () => {});
-    return () => { active = false; };
-  }, [plugin.id, versionKey]);
-  const unused = usage ? versions.slice(1).filter((version) => !version.bundled && !usage[version.version]?.length) : [];
   const local = !plugin.origin && !plugin.bundled && !plugin.preinstalled && !personal;
-  const everyProject = useEveryProjectSwitch(onChanged);
   const tryIt = useStorePluginTry(plugin, onTry);
   // Trying it turns it on in the project, which allows it.
   const canTry = Boolean(onTry) && enabled;
@@ -321,7 +362,7 @@ export function StorePluginDetail({ group, market, updates, onUpdate, onUpdateSo
   const tabs: { value: StoreDetailTab; label: string; count?: number }[] = [
     { value: "about", label: t("plugins.about") },
     ...(plugin.skills.length ? [{ value: "skills" as const, label: t("plugins.skills"), count: plugin.skills.length }] : []),
-    ...(hasToolAccess || plugin.settings.length || plugin.settingsView?.status || providers.providers?.length ? [{ value: "settings" as const, label: t("common.settings") }] : []),
+    ...(hasToolAccess || plugin.settings.length || plugin.settingsView?.status || plugin.mcpServers?.length || providers.providers?.length ? [{ value: "settings" as const, label: t("common.settings") }] : []),
   ];
   // Uninstalling the newest version can take away the tab that was open.
   const tab = tabs.some((item) => item.value === selectedTab) ? selectedTab : "about";
@@ -349,11 +390,22 @@ export function StorePluginDetail({ group, market, updates, onUpdate, onUpdateSo
       if (versions.length === 1) onRemoved();
     });
   };
-  const removeUnused = () => void act("remove-unused", async () => {
-    for (const version of unused) await uninstallStorePlugin(plugin.id, version.version);
-    setUsage(undefined);
-  });
   const adds = pluginAddRows(plugin.adds);
+  const updateAction = update && onUpdate ? { label: t("pluginStore.updateTo", { version: update.version }), run: () => onUpdate(update) }
+    : fromSource && onUpdateSource ? {
+      label: fromSource.version ? t("pluginStore.updateTo", { version: fromSource.version }) : t("pluginStore.updateToCommit", { commit: fromSource.commit?.slice(0, 7) ?? "" }),
+      run: () => onUpdateSource(fromSource),
+    } : undefined;
+
+  // What its row's right-click menu has that the page doesn't show already: the update, the switch
+  // and Edit with AI are in view. With several versions, each is uninstalled from Information.
+  const removable = versions.filter((version) => !version.bundled);
+  const menu: MenuEntry[] = [
+    { label: t("pluginLog.viewLog"), icon: <FileText size="sm" />, onSelect: () => setLogOpen(true) },
+    ...(window.ohMyGameDesktop && !plugin.bundled ? [{ label: t("plugins.openFolder"), icon: <FolderOpen size="sm" />, onSelect: () => browse(() => window.ohMyGameDesktop?.browsePluginDirectory(plugin.id)) }] : []),
+    ...(personal ? [{ label: t("pluginStore.export"), icon: <Upload size="sm" />, disabled: !!busy, onSelect: () => setExporting(true) }] : []),
+    ...(removable.length === 1 ? ["separator" as const, { label: t("pluginStore.uninstall"), icon: <Trash2 size="sm" />, danger: true, disabled: !!busy, onSelect: () => setRemoving(removable[0]) }] : []),
+  ];
 
   return <div className="plugin-page">
     <PluginHead tile={<StoreTile plugin={plugin} large />} title={plugin.displayName} description={plugin.description} badges={
@@ -363,13 +415,20 @@ export function StorePluginDetail({ group, market, updates, onUpdate, onUpdateSo
         plugin.origin?.type === "development" && "development",
       ]} />
     }>
-      {canTry && firstExample ? <div className="plugin-head-actions" ref={tryIt.anchor}>
-        <Button variant="primary" icon={<Play size={14} />} aria-haspopup="dialog" aria-expanded={Boolean(tryIt.prompt)}
-          onClick={() => tryIt.open(firstExample)}>{t("plugins.tryNow")}</Button>
+      {/* Its next step at the top, as Get is on a plugin not yet installed: an update, trying it, or for
+          the person's own, publishing it; the rest is in ⋯, the same menu as its row's. */}
+      <div className="plugin-head-actions" ref={tryIt.anchor}>
+        {personal ? <Button icon={<WandSparkles size="sm" />} disabled={!!busy} onClick={() => void openPluginBuilder(plugin.id).catch((cause) => setError(message(cause)))}>{t("plugins.editWithAi")}</Button> : null}
+        {updateAction ? <Button variant="primary" icon={<RefreshCw size="sm" />} disabled={!!busy || installDisabled} onClick={updateAction.run}>{updateAction.label}</Button> : null}
+        {canTry && firstExample ? <Button variant={updateAction || personal ? "secondary" : "primary"} icon={<Play size="sm" />} aria-haspopup="dialog" aria-expanded={Boolean(tryIt.prompt)}
+          onClick={() => tryIt.open(firstExample)}>{t("plugins.tryNow")}</Button> : null}
+        {personal && !updateAction ? <Button variant="primary" icon={<Share2 size="sm" />} disabled={!!busy} onClick={() => setPublishing(true)}>{t("pluginBuilder.publish.action")}</Button> : null}
+        <DropdownMenu placement="bottom-end" items={menu} trigger={(props) =>
+          <IconButton {...props} label={t("plugins.moreActionsFor", { name: plugin.displayName })}><MoreHorizontal size="md" /></IconButton>} />
         {tryIt.popover}
-      </div> : null}
+      </div>
     </PluginHead>
-    {error ?? everyProject.error ? <Alert tone="danger" title={error ?? everyProject.error} /> : null}
+    {error ? <Alert tone="danger" title={error} /> : null}
     {plugin.developmentError ? <Alert tone="danger" title={t("pluginStore.developmentError")}>{plugin.developmentError}</Alert> : null}
     {blocks.map((block) => <Alert key={block.version} tone="danger" title={t("pluginStore.blocked", { version: block.version, reason: block.reason })} />)}
     {enabled && plugin.quarantined ? <Alert tone="danger" title={t("pluginLog.quarantined")} action={<>
@@ -377,6 +436,16 @@ export function StorePluginDetail({ group, market, updates, onUpdate, onUpdateSo
       <Button size="sm" disabled={!!busy} onClick={restart}>{t("pluginLog.turnOnAgain")}</Button>
     </>}>{t("pluginLog.quarantinedHint")}</Alert> : null}
 
+    {/* Its one switch, on a row of its own that says what on and off mean. */}
+    {enabled && !plugin.appOnly ? <div className="plugin-enable">
+      <Switch checked={plugin.everyProject} disabled={!!busy || installDisabled}
+        label={t("plugins.everyProjectSwitch", { name: plugin.displayName })} onChange={(on) => everyProject.toggle(plugin, on)} />
+      <span className="plugin-enable-text">
+        <strong>{t("plugins.scopeEveryProject")}</strong>
+        <small>{plugin.capabilities.includes("sessions") ? t("pluginStore.sessionScopeHint") : t("pluginStore.scopeHint")}</small>
+      </span>
+    </div> : null}
+    {!safeMode && enabled && plugin.everyProject && plugin.grants?.allowed.includes("sessions") && plugin.capabilities.includes("sessions") ? <SessionBackgroundPrompt /> : null}
     <InstalledScreenshots plugin={plugin} />
     <div className="plugin-layout">
       <div className="plugin-main">
@@ -384,7 +453,6 @@ export function StorePluginDetail({ group, market, updates, onUpdate, onUpdateSo
         {/* Every tab stays mounted, so unsaved settings survive switching tabs. */}
         <div className="plugin-tab" role="tabpanel" aria-label={t("plugins.about")} hidden={tab !== "about"}>
           {plugin.longDescription ? <p className="plugin-long">{plugin.longDescription}</p> : null}
-          {plugin.capabilities.includes("sessions") ? <p className="plugin-long">{t("pluginStore.sessionScopeHint")}</p> : plugin.appOnly ? null : <p className="plugin-long">{t("pluginStore.scopeHint")}</p>}
           {plugin.examples.length ? <section className="plugins-section" aria-label={t("plugins.tryIt")}>
             <h2>{t("plugins.tryIt")}</h2>
             <div className="plugin-prompt-list">{plugin.examples.map((example) => <button type="button" key={example} className="plugin-prompt" disabled={!canTry}
@@ -407,70 +475,48 @@ export function StorePluginDetail({ group, market, updates, onUpdate, onUpdateSo
         {tabs.some((item) => item.value === "settings") ? <div className="plugin-tab plugin-settings" role="tabpanel" aria-label={t("common.settings")} hidden={tab !== "settings"}>
           {hasToolAccess ? <PluginToolAccess key={plugin.id} id={plugin.id} active={tab === "settings"} /> : null}
           {providers.providers?.length ? <PluginProviderList providers={providers.providers} /> : null}
-          {plugin.settingsView?.status ? <PluginSettingsActions key={`${plugin.id}:${plugin.revision}`} plugin={plugin} active={tab === "settings"} onConfigurationChanged={() => setConfigurationRevision((value) => value + 1)} enabled={!safeMode && enabled && plugin.everyProject && !!plugin.grants?.allowed.includes("sessions")} /> : null}
+          {plugin.settingsView?.status ? <PluginSettingsActions key={`${plugin.id}:${plugin.revision}`} plugin={plugin} active={tab === "settings"} onConfigurationChanged={() => setConfigurationRevision((value) => value + 1)} enabled={!safeMode && enabled && !!plugin.runnable} /> : null}
           {settingsReady && settings.length ? <StorePluginSettings key={plugin.id + plugin.version} plugin={plugin} fields={settings} revision={configurationRevision} /> : null}
+          <PluginMcpServers key={`${plugin.id}:${configurationRevision}`} plugin={plugin} enabled={!safeMode && enabled && !!plugin.runnable} />
         </div> : null}
       </div>
-      <aside className="plugin-side" aria-label={t("plugins.management")}>
-        <h2>{t("plugins.management")}</h2>
-        {enabled ? <dl className="plugin-props">
-          <dt>{t("plugins.everyProject")}</dt>
-          <dd className="plugin-state">
-            <Switch size="sm" checked={plugin.everyProject} disabled={!!busy || !!everyProject.busy}
-              label={t("plugins.everyProjectSwitch", { name: plugin.displayName })} onChange={(on) => everyProject.toggle(plugin, on)} />
-            <span>{plugin.everyProject ? t("plugins.scopeEveryProject") : t("plugins.scopeSomeProjects")}</span>
-          </dd>
-        </dl> : null}
-        {!safeMode && enabled && plugin.everyProject && plugin.grants?.allowed.includes("sessions") && plugin.capabilities.includes("sessions") ? <SessionBackgroundPrompt /> : null}
+      <aside className="plugin-side" aria-label={t("pluginCatalog.information")}>
+        <h2>{t("pluginCatalog.information")}</h2>
         <dl className="plugin-props">
           <dt>{t("plugins.source")}</dt>
           <dd>{plugin.bundled || plugin.preinstalled ? t("plugins.includedWithOhMyGame") : plugin.id}</dd>
           {plugin.categories?.length ? <><dt>{t("pluginCatalog.categoriesLabel")}</dt><dd>{plugin.categories.map(categoryLabel).join(" · ")}</dd></> : null}
           {plugin.keywords?.length ? <><dt>{t("pluginCatalog.keywords")}</dt><dd><PluginKeywords keywords={plugin.keywords} onSearch={onSearch} /></dd></> : null}
           {plugin.appliesTo?.length ? <><dt>{t("pluginCatalog.worksWith")}</dt><dd>{appliesToLabels(plugin.appliesTo).join(" · ")}</dd></> : null}
-          {plugin.origin?.type === "github" ? <><dt>{t("plugins.repository")}</dt><dd><a href={`https://github.com/${plugin.origin.repository}`} target="_blank" rel="noreferrer">GitHub · {plugin.origin.repository}<ExternalLink size={11} /></a></dd></> : null}
+          {plugin.origin?.type === "github" ? <><dt>{t("plugins.repository")}</dt><dd><a href={`https://github.com/${plugin.origin.repository}`} target="_blank" rel="noreferrer" title={`github.com/${plugin.origin.repository}`}>{repositoryLabel(plugin.origin.repository)}<ExternalLink size="xs" /></a></dd></> : null}
           {plugin.origin?.type === "development" ? <><dt>{t("pluginStore.developmentFolder")}</dt><dd className="plugins-mono" title={t("pluginStore.developmentHint")}>{plugin.origin.folder}</dd></> : null}
-          {plugin.origin?.type === "npm" ? <><dt>{t("pluginStore.npmPackage")}</dt><dd>{plugin.origin.registry === "npmjs" ? <a href={`https://www.npmjs.com/package/${plugin.origin.package}/v/${plugin.origin.version}`} target="_blank" rel="noreferrer">{plugin.origin.package}<ExternalLink size={11} /></a> : plugin.origin.package}</dd></> : null}
-          {plugin.homepage ? <><dt>{t("pluginStore.homepage")}</dt><dd><a href={plugin.homepage} target="_blank" rel="noreferrer">{new URL(plugin.homepage).host}<ExternalLink size={11} /></a></dd></> : null}
+          {plugin.origin?.type === "npm" ? <><dt>{t("pluginStore.npmPackage")}</dt><dd>{plugin.origin.registry === "npmjs" ? <a href={`https://www.npmjs.com/package/${plugin.origin.package}/v/${plugin.origin.version}`} target="_blank" rel="noreferrer">{plugin.origin.package}<ExternalLink size="xs" /></a> : plugin.origin.package}</dd></> : null}
+          {plugin.homepage ? <><dt>{t("pluginStore.homepage")}</dt><dd><a href={plugin.homepage} target="_blank" rel="noreferrer">{new URL(plugin.homepage).host}<ExternalLink size="xs" /></a></dd></> : null}
           <dt>{versions.length > 1 ? t("pluginStore.versions") : t("plugins.version")}</dt>
           <dd>
-            <ul className="plugin-store-versions">
+            {/* One version is uninstalled from ⋯; with several, each says which projects need it. */}
+            {versions.length > 1 ? <ul className="plugin-store-versions">
               {versions.map((version) => <li key={version.version}>
                 <span className="plugins-mono">v{version.version}</span>
-                {unused.includes(version) ? <span className="plugins-note">{t("pluginStore.unusedVersion")}</span> : null}
                 {!version.bundled ? <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => setRemoving(version)}>
                   {t("pluginStore.uninstall")}
                 </Button> : null}
               </li>)}
-            </ul>
+            </ul> : <span className="plugins-mono">v{plugin.version}</span>}
           </dd>
         </dl>
-        {update && onUpdate ? <div className="plugin-side-actions">
-          <Button icon={<RefreshCw size={14} />} disabled={!!busy} onClick={() => onUpdate(update)}>{t("pluginStore.updateTo", { version: update.version })}</Button>
-        </div> : null}
-        {fromSource && onUpdateSource ? <div className="plugin-side-actions">
-          <Button icon={<RefreshCw size={14} />} disabled={!!busy} onClick={() => onUpdateSource(fromSource)}>
-            {fromSource.version ? t("pluginStore.updateTo", { version: fromSource.version }) : t("pluginStore.updateToCommit", { commit: fromSource.commit?.slice(0, 7) ?? "" })}
-          </Button>
-        </div> : null}
-        {unused.length ? <div className="plugin-side-actions">
-          <Button disabled={!!busy} onClick={removeUnused}>{t("pluginStore.removeUnused", { count: unused.length })}</Button>
+        {/* Nothing is released on npm any more; OhMyGame's own update from its GitHub releases instead. */}
+        {plugin.origin?.type === "npm" && !releaseJoins(plugin.origin, `${OHMYGAME_GITHUB_OWNER}/ohmygame-plugins`) ? <div className="plugin-side-actions">
+          <p className="plugins-note">{t("pluginStore.npmNoUpdates")}</p>
         </div> : null}
         {local ? <div className="plugin-side-actions">
           <p className="plugins-note">{t("pluginStore.localUpdateHint")}</p>
-          {onAddAgain ? <Button disabled={!!busy} onClick={onAddAgain}>{t("pluginStore.addAgain")}</Button> : null}
-        </div> : null}
-        <div className="plugin-side-actions">
-          <Button disabled={!!busy} onClick={() => setLogOpen(true)}>{t("pluginLog.viewLog")}</Button>
-        </div>
-        {!plugin.bundled && (personal || window.ohMyGameDesktop) ? <div className="plugin-side-actions">
-          {personal ? <Button icon={<WandSparkles size={14} />} disabled={!!busy} onClick={() => void openPluginBuilder(plugin.id).catch((cause) => setError(message(cause)))}>{t("plugins.editWithAi")}</Button> : null}
-          {personal ? <Button icon={<Upload size={14} />} disabled={!!busy} onClick={() => setExporting(true)}>{t("pluginStore.export")}</Button> : null}
-          {window.ohMyGameDesktop ? <Button icon={<FolderOpen size={14} />} disabled={!!busy} onClick={() => browse(() => window.ohMyGameDesktop?.browsePluginDirectory(plugin.id))}>{t("plugins.openFolder")}</Button> : null}
+          {onAddAgain ? <Button disabled={!!busy || installDisabled} onClick={onAddAgain}>{t("pluginStore.addAgain")}</Button> : null}
         </div> : null}
       </aside>
     </div>
     {exporting ? <PluginExportDialog plugin={plugin} onClose={() => setExporting(false)} /> : null}
+    {publishing ? <PluginPublishDialog plugin={plugin} onClose={() => setPublishing(false)} /> : null}
     {logOpen ? <PluginLogDialog plugin={plugin.id} displayName={plugin.displayName} onClose={() => setLogOpen(false)} onChanged={() => void onChanged()} /> : null}
     {removing ? <UninstallDialog plugin={plugin} version={removing} onCancel={() => setRemoving(undefined)}
       onUninstall={(keepData) => remove(removing, keepData)} /> : null}
@@ -639,14 +685,14 @@ export function StorePluginSettings({ plugin, fields = plugin.settings, revision
             />
           )}
           {field.description ? <PluginSettingDescription id={describedBy!} description={field.description} /> : null}
-          {field.type === "secret" && configured ? <button className="plugin-detail-secondary" type="button" onClick={() => set(null)}>
+          {field.type === "secret" && configured ? <Button onClick={() => set(null)}>
             {values[field.name] === null ? t("pluginControls.willClear") : t("pluginControls.clearSaved")}
-          </button> : null}
+          </Button> : null}
         </div>;
       })}
-      <button className="plugin-detail-primary" type="submit" disabled={busy || !fields.some((field) => field.name in values)}>
+      <Button variant="primary" type="submit" disabled={busy || !fields.some((field) => field.name in values)}>
         {busy ? t("common.saving") : t("pluginControls.saveConfiguration")}
-      </button>
+      </Button>
     </form> : !error ? <p>{t("pluginControls.loadingConfiguration")}</p> : null}
     {notice ? <p role="status">{notice}</p> : null}
     {error ? <p role="alert">{error}</p> : null}
@@ -691,7 +737,7 @@ function PluginJsonSetting({ id, describedBy, label, value, onChange }: {
         }
       })();
     }} />
-    <button type="button" className="plugin-detail-secondary" aria-label={t("pluginControls.importJsonFor", { field: label })} onClick={() => file.current?.click()}>{t("pluginControls.importJson")}</button>
+    <Button aria-label={t("pluginControls.importJsonFor", { field: label })} onClick={() => file.current?.click()}>{t("pluginControls.importJson")}</Button>
     {error ? <p role="alert">{error}</p> : null}
   </div>;
 }
@@ -702,10 +748,10 @@ function PluginSettingDescription({ id, description }: { id: string; description
   return <>
     <small id={id}>{hint}</small>
     {paragraphs.length ? <details className="plugin-setting-help">
-      <summary><CircleHelp size={13} aria-hidden="true" />{t("pluginControls.fieldHelp")}</summary>
+      <summary><CircleHelp size="sm" aria-hidden="true" />{t("pluginControls.fieldHelp")}</summary>
       <div>{paragraphs.join("\n\n").split(/(https:\/\/[^\s<>"']+)/).map((part, index) =>
         part.startsWith("https://") && URL.canParse(part)
-          ? <a key={index} href={part} target="_blank" rel="noreferrer" title={part}>{new URL(part).hostname}<ExternalLink size={11} aria-hidden="true" /></a>
+          ? <a key={index} href={part} target="_blank" rel="noreferrer" title={part}>{new URL(part).hostname}<ExternalLink size="xs" aria-hidden="true" /></a>
           : part,
       )}</div>
     </details> : null}
@@ -716,6 +762,7 @@ function message(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
+/** `owner/repo` that a narrow column wraps after the slash rather than mid-word, as the market dialog shows it. */
 /** Copies a plugin made in the Plugin Builder out as a package its author can publish. */
 export function PluginExportDialog({ plugin, onClose }: { plugin: StorePlugin; onClose: () => void }): ReactNode {
   const [publisher, setPublisher] = useState("");

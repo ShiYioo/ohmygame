@@ -31,6 +31,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.doUnmock(CODING_WORKSPACE);
+  vi.doUnmock(PAGE_CAPTURE);
 });
 
 const READY: DesktopRuntimeState = {
@@ -43,6 +44,7 @@ const BASE =
   "/projects/project/conversations/conversation/checkpoints/checkpoint-1";
 const UNFINISHED = "/projects/project/checkpoints/unfinished";
 const CODING_WORKSPACE = path.resolve("src/renderer/coding-workspace.tsx");
+const PAGE_CAPTURE = path.resolve("src/renderer/page-capture.ts");
 const CHANGES: CheckpointChangeItem[] = [
   { path: "a.js", kind: "modified", state: "applied" },
   { path: "b.js", kind: "added", state: "applied" },
@@ -62,7 +64,6 @@ function detail(turnId: string, changes?: TurnChanges): ConversationDetail {
     cursor: 0,
     agent: { status: "idle" },
     settings: {},
-    plan: { mode: "normal" },
     pendingPrompts: [], scheduledMessages: [],
     turns: [
       {
@@ -103,7 +104,7 @@ async function openProject(
     ComponentProps<
       typeof import("../src/renderer/project-shell.js").ProjectShell
     >,
-    "initialPrompt" | "onInitialPromptHandled" | "onOpenConversation" | "view"
+    "initialPrompt" | "onInitialPromptHandled" | "onOpenConversation" | "onNavigate" | "view"
   >> & { wrap?: (shell: ReactNode) => ReactNode } = {},
 ) {
   const { wrap = (shell: ReactNode) => shell, ...props } = shellProps;
@@ -156,7 +157,8 @@ async function openProject(
         return new Response(
           new ReadableStream<Uint8Array>({
             start(controller) {
-              daemon.events = controller;
+              // `send` speaks for the project's stream, not the canvas's or the activity's.
+              if (pathname === "/projects/project/events") daemon.events = controller;
               init.signal!.addEventListener(
                 "abort",
                 () =>
@@ -257,6 +259,13 @@ async function click(name: string) {
   await act(async () => button(name)!.click());
   await settle();
 }
+/** Opens a panel that waits in the + menu, such as a game's Code. */
+async function openPanel(name: string) {
+  await act(async () => container.querySelector<HTMLButtonElement>(".dock-area-center .dock-add")!.click());
+  const item = [...document.querySelectorAll<HTMLButtonElement>(".ui-menu-item")].find((candidate) => candidate.textContent?.trim() === name)!;
+  await act(async () => item.click());
+  await settle();
+}
 
 describe("project shell layout", () => {
   it("follows the model a conversation with none starts on when it sends", async () => {
@@ -271,11 +280,15 @@ describe("project shell layout", () => {
       return undefined;
     });
     const profiles = () => daemon.requests.filter((request) => request.route === "/agent-runtimes/codex-cli/profiles");
+    const capabilities = () => daemon.requests.filter((request) => request.route.includes("/capabilities"));
     expect(profiles()).toHaveLength(0);
+    expect(capabilities()).toHaveLength(1);
     await typePrompt("Make a game", container);
     await click("Send prompt");
-    // Its Codex account controls load once the conversation's own model is known.
+    // Its Codex account controls load once the conversation's own model is known,
+    // and its Skills again, as each coding agent reads the project's own from its own folders.
     await vi.waitFor(() => expect(profiles()).toHaveLength(1));
+    await vi.waitFor(() => expect(capabilities()).toHaveLength(2));
   });
 
   it("does not reformat historical responses while the current response streams, and keeps branching available", async () => {
@@ -345,6 +358,20 @@ describe("project shell layout", () => {
     ).toContain("history-entry");
   });
 
+  it("asks what to make in a conversation with nothing in it yet, and not once it has turns", async () => {
+    vi.doMock(CODING_WORKSPACE, () => ({ CodingWorkspace: () => null }));
+    await openProject(() => undefined, { ...detail("history"), turns: [] });
+    await settle();
+    expect(container.querySelector(".chat-start .ui-empty-title")?.textContent).toBe("What should we make?");
+    // The line says what happens for the project's type, here a General project.
+    expect(container.querySelector(".chat-start .ui-empty-description")?.textContent).toBe("Say what game you want; the agent suggests what to build it with.");
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await openProject(() => undefined, detail("history"));
+    await settle();
+    expect(container.querySelector(".chat-start")).toBeNull();
+  });
+
   it("applies streamed text together on a frame, at most every 50 ms, before any later event", async () => {
     vi.doMock(CODING_WORKSPACE, () => ({ CodingWorkspace: () => null }));
     const daemon = await openProject(() => undefined, detail("history"));
@@ -402,7 +429,7 @@ describe("project shell layout", () => {
     // A General project without a preview offers no game panel. The design
     // route brings its canvas forward, beside the design document.
     expect(tabs("left")).toEqual(["*Chat"]);
-    expect(tabs("center")).toEqual(["Code", "Design", "*Canvas", "Assets"]);
+    expect(tabs("center")).toEqual(["*Canvas"]);
     const composer = document.querySelector(".composer");
     expect(composer).not.toBeNull();
     await click("Close Chat");
@@ -439,8 +466,8 @@ describe("project shell layout", () => {
     expect(button("Layout and panels")).toBeUndefined();
     expect(button("Project settings")).toBeUndefined();
     await act(async () => container.querySelector<HTMLButtonElement>(".project-name")!.click());
-    expect([...document.querySelectorAll(".ui-menu-item")].map((item) => item.textContent?.trim()).slice(0, 2)).toEqual(["Project settings…", "Plugins…"]);
-    await act(async () => menuItem("Project settings…").click());
+    expect([...document.querySelectorAll(".ui-menu-item")].map((item) => item.textContent?.trim()).slice(0, 2)).toEqual(["Project settings", "Plugins"]);
+    await act(async () => menuItem("Project settings").click());
     expect([...document.querySelectorAll('.project-settings [role="tab"]')].map((tab) => tab.textContent)).toEqual(["General", "Preview"]);
     expect(document.querySelector(".project-settings .workspace-settings")).not.toBeNull();
     await act(async () => document.querySelector<HTMLButtonElement>('.project-settings [aria-label="Close"]')!.click());
@@ -452,8 +479,29 @@ describe("project shell layout", () => {
     await act(async () => container.querySelector<HTMLButtonElement>(".dock-area-center .dock-add")!.click());
     await act(async () => menuItem("Game").click());
     await settle();
-    expect(tabs("center")).toEqual(["Code", "Design", "Canvas", "Assets", "*Game"]);
+    expect(tabs("center")).toEqual(["Canvas", "*Game"]);
     expect(container.querySelector(".project-top-play")).toBeNull();
+  });
+
+  it("removes the project from its own menu and then goes home, staying when the daemon refuses", async () => {
+    const onNavigate = vi.fn();
+    let refuse = true;
+    const daemon = await openProject((route, init) => init.method === "DELETE" && route === "/projects/project"
+      ? refuse ? Response.json({ error: "Wait for the agent to finish before deleting this project" }, { status: 409 }) : new Response(null, { status: 204 })
+      : undefined, undefined, { onNavigate });
+    const remove = async () => {
+      await act(async () => container.querySelector<HTMLButtonElement>(".project-name")!.click());
+      await act(async () => [...document.querySelectorAll<HTMLButtonElement>(".ui-menu-item")].find((item) => item.textContent?.trim() === "Remove from OhMyGame")!.click());
+      await act(async () => [...document.querySelectorAll<HTMLButtonElement>(".ui-dialog button")].find((item) => item.textContent === "Delete")!.click());
+      await settle();
+    };
+    await remove();
+    expect(daemon.requests.filter((request) => request.method === "DELETE")).toHaveLength(1);
+    expect(container.textContent).toContain("Wait for the agent to finish before deleting this project");
+    expect(onNavigate).not.toHaveBeenCalled();
+    refuse = false;
+    await remove();
+    expect(onNavigate).toHaveBeenCalledWith("home");
   });
 });
 
@@ -511,7 +559,7 @@ describe("plugins in the project shell", () => {
 
   it("shows a Plugin Builder draft's panel page under a Preview tab, as an installed plugin's", async () => {
     vi.doMock(CODING_WORKSPACE, () => ({ CodingWorkspace: () => null }));
-    await openProject(
+    const daemon = await openProject(
       (route) => {
         if (route.startsWith("/projects/project/plugin-panels")) return Response.json([
           { id: "main", plugin: "acme/board", version: "1.0.0", title: "Board", area: "right", capabilities: {}, commands: [], url: "http://plugins.test/acme/board/1.0.0/panel/index.html" },
@@ -531,6 +579,56 @@ describe("plugins in the project shell", () => {
       "http://plugins.test/acme/board/1.0.0/panel/index.html",
       "http://plugins.test/_draft/2b2c8e0a-0000-4000-8000-000000000000/panel/index.html?revision=abc",
     ]));
+    // A restore, such as a plugin's change outside a turn, remounts the workspace but not the pages, which hear it as files.
+    const before = [...document.querySelectorAll("iframe.plugin-frame")];
+    await act(async () => daemon.send(1, "workspace.restored", { version: "restored", changed: ["fx/spark.js"] }));
+    await settle();
+    expect([...document.querySelectorAll("iframe.plugin-frame")]).toEqual(before);
+    expect(before.every((frame) => frame.isConnected)).toBe(true);
+  });
+
+  it("captures a plugin panel for an agent's panel_screenshot, only in the desktop app", async () => {
+    vi.doMock(CODING_WORKSPACE, () => ({ CodingWorkspace: () => null }));
+    const captureElement = vi.fn(async () => ({ blob: new Blob(["png"], { type: "image/png" }), width: 320, height: 200 }));
+    vi.doMock(PAGE_CAPTURE, async (original) => ({ ...await original<typeof import("../src/renderer/page-capture.js")>(), captureElement }));
+    const daemon = await openProject((route, init) => {
+      if (route.startsWith("/projects/project/plugin-panels")) return Response.json([
+        { id: "main", plugin: "acme/board", version: "1.0.0", title: "Board", area: "right", capabilities: {}, commands: [], url: "about:blank" },
+      ]);
+      if (route.startsWith("/projects/project/plugin-panel-captures/") && init.method === "POST") return new Response(null, { status: 204 });
+      return undefined;
+    }, detail("live-turn"));
+    await settle();
+    const answers = (request: string) => daemon.requests
+      .filter((item) => item.route === `/projects/project/plugin-panel-captures/${request}`)
+      .map((item) => JSON.parse(item.body!) as unknown);
+    const ask = (id: number, request: string, plugin = "acme/board", expires = Date.now() + 15_000) =>
+      act(async () => daemon.send(id, "plugin.panel.capture", { request, plugin, panel: "main", expires }));
+
+    // A window without the desktop app's capture says why, so the agent hears it once every window has.
+    await ask(10, "browser");
+    await vi.waitFor(() => expect(answers("browser")).toEqual([{ declined: expect.stringMatching(/only be captured in the desktop app/) }]));
+    Object.assign(window.ohMyGameDesktop!, { capturePage: vi.fn() });
+    // A panel it doesn't list is read again first, as the daemon may know of one it hasn't read yet.
+    const listings = () => daemon.requests.filter((item) => item.route.startsWith("/projects/project/plugin-panels")).length;
+    const listed = listings();
+    await ask(11, "gone", "acme/gone");
+    await vi.waitFor(() => expect(answers("gone")).toEqual([{ declined: expect.stringMatching(/acme\/gone's panel main isn't available/) }]), { timeout: 5_000 });
+    expect(listings()).toBeGreaterThan(listed);
+
+    // The window claims it, then answers with the panel's capture once its page has shown.
+    await ask(12, "board");
+    await vi.waitFor(() => expect(answers("board")).toHaveLength(2), { timeout: 5_000 });
+    expect(answers("board")).toEqual([
+      { started: true },
+      { image: { panel: "main", mediaType: "image/png", data: btoa("png"), width: 320, height: 200, theme: expect.stringMatching(/^(light|dark)$/) } },
+    ]);
+    expect(captureElement).toHaveBeenCalledWith(expect.any(HTMLElement), 1600);
+
+    // A request past its time, as a replayed one is, is left alone.
+    await ask(13, "stale", "acme/board", Date.now() - 1);
+    await settle();
+    expect(answers("stale")).toEqual([]);
   });
 
   it("doesn't offer the initial message again when its request was lost on the way, as the turn may have started", async () => {
@@ -546,9 +644,23 @@ describe("plugins in the project shell", () => {
     );
     await settle();
     expect(handled).toHaveBeenCalledOnce();
-    expect(container.querySelector(".composer-error")?.textContent).toContain("Failed to fetch");
+    // Said in the person's words, not the browser's "Failed to fetch".
+    expect(container.querySelector(".composer-error")?.textContent).toContain("Background service unavailable");
     expect(container.querySelector(".composer-info")).toBeNull();
     expect(promptText(container)).toBe("");
+  });
+
+  it("keeps Plan on in the conversation after a first message sent in plan mode", async () => {
+    vi.doMock(CODING_WORKSPACE, () => ({ CodingWorkspace: () => null }));
+    const handled = vi.fn();
+    await openProject(
+      () => undefined,
+      detail("live-turn"),
+      { initialPrompt: { generation: 1, prompt: "Plan my game", mentions: [], images: [], mode: "planning" }, onInitialPromptHandled: handled },
+    );
+    await settle();
+    expect(handled).toHaveBeenCalledOnce();
+    expect(container.querySelector(".composer-plan-mode")).not.toBeNull();
   });
 
   it("shows a plugin's frame once its page has the app's theme", async () => {
@@ -612,6 +724,230 @@ describe("plugins in the project shell", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("hands a page's tools their calls, through its bridge, and its context to the composer", async () => {
+    const { connectPluginFrame } = await import("../src/renderer/plugin-frame.js");
+    const { connect } = await import("../packages/plugin-ui/index.js");
+    const setContext = vi.fn();
+    const context = {
+      plugin: { id: "acme/fx", version: "1.0.0", panel: "main" },
+      locale: "en" as const,
+      capabilities: { composer: true },
+      commands: [],
+      project: () => ({ name: "Game", type: "web-game" }),
+      storage: { get: async () => null, set: async () => {} },
+      files: NO_FILES,
+      runCommand: async () => null,
+      history: async () => ({ turns: [] }),
+      usage: async () => ({ rows: [] }),
+      toast: () => {},
+      confirm: async () => false,
+      setContext,
+    };
+    // The page's own bridge, as the app serves it, on the other end of the port; a page listens before the app sends it.
+    const connecting = connect();
+    const connection = connectPluginFrame({
+      postMessage: (data: unknown, _origin: string, ports: MessagePort[]) => window.dispatchEvent(new MessageEvent("message", { source: window, data, ports })),
+    } as unknown as Window, context);
+    const host = await connecting;
+    await host.context.set({ label: "Ricochet", text: "Effect impacts/ricochet, frame 3 of 11" });
+    expect(setContext).toHaveBeenLastCalledWith({ label: "Ricochet", text: "Effect impacts/ricochet, frame 3 of 11" });
+    await host.context.clear();
+    expect(setContext).toHaveBeenLastCalledWith(undefined);
+
+    // A call that comes before the page handles its tool waits for it.
+    const hooks = () => ({ onAccepted: vi.fn(), onProgress: vi.fn() });
+    const first = hooks();
+    const selected = connection.tools.call("select", { id: "impacts/ricochet" }, first, new AbortController().signal);
+    host.tools.handle("select", async (input: { id: string }, call) => {
+      call.progress("Loading");
+      return { shown: input.id };
+    });
+    await expect(selected).resolves.toEqual({ shown: "impacts/ricochet" });
+    expect(first.onAccepted).toHaveBeenCalledTimes(1);
+    expect(first.onProgress).toHaveBeenCalledWith("Loading");
+
+    host.tools.handle("fail", () => { throw new Error("No such effect"); });
+    await expect(connection.tools.call("fail", {}, hooks(), new AbortController().signal)).rejects.toThrow("No such effect");
+    // An answer that can't be copied is the tool's error rather than no answer at all.
+    host.tools.handle("uncopyable", () => ({ run: () => {} }));
+    await expect(connection.tools.call("uncopyable", {}, hooks(), new AbortController().signal)).rejects.toThrow(/can't be sent/);
+
+    // Stopping the caller reaches the handler's signal.
+    let stopped = false;
+    host.tools.handle("slow", (_input, call) => new Promise((resolve) => call.signal.addEventListener("abort", () => { stopped = true; resolve(null); })));
+    const controller = new AbortController();
+    const slow = connection.tools.call("slow", {}, { onAccepted: () => controller.abort(), onProgress: () => {} }, controller.signal);
+    await expect(slow).rejects.toThrow("Cancelled");
+    await vi.waitFor(() => expect(stopped).toBe(true));
+
+    // A page that goes away leaves no call waiting.
+    host.tools.handle("never", () => new Promise(() => {}));
+    const never = connection.tools.call("never", {}, hooks(), new AbortController().signal);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    connection.close();
+    await expect(never).rejects.toThrow(/closed or reloaded/);
+
+    // A context's label names its panel, which gives way so the label fits the 200 characters a message takes.
+    const { panelContextLabel } = await import("../src/renderer/project-shell.js");
+    expect(panelContextLabel("FX", "Ricochet")).toBe("FX: Ricochet");
+    const long = panelContextLabel("P".repeat(200), "L".repeat(120));
+    expect(long).toHaveLength(200);
+    expect(long.endsWith(`…: ${"L".repeat(120)}`)).toBe(true);
+  });
+
+  it("tells a page the state its panel was opened with, once, and lets a showing page open its plugin's panels", async () => {
+    const { PluginFrame } = await import("../src/renderer/plugin-frame.js");
+    const openPanel = vi.fn();
+    const context = {
+      plugin: { id: "acme/fx", version: "1.0.0", panel: "main" },
+      locale: "en" as const,
+      capabilities: {},
+      commands: [],
+      project: () => ({ name: "Game", type: "web-game" }),
+      storage: { get: async () => null, set: async () => {} },
+      files: NO_FILES,
+      runCommand: async () => null,
+      history: async () => ({ turns: [] }),
+      usage: async () => ({ rows: [] }),
+      toast: () => {},
+      confirm: async () => false,
+      openPanel,
+      panelIds: ["main", "library"],
+    };
+    const onOpenHeard = vi.fn();
+    const hellos: Array<Record<string, unknown>> = [];
+    let page: MessagePort | undefined;
+    const post = vi.spyOn(HTMLIFrameElement.prototype, "contentWindow", "get").mockReturnValue({
+      postMessage: (data: Record<string, unknown>, _origin: string, ports: MessagePort[]) => {
+        hellos.push(data);
+        page = ports[0];
+      },
+    } as unknown as Window);
+    try {
+      // Opened with a state before its page loads: the handshake carries it.
+      const first = { state: { effect: "impacts/ricochet" } };
+      await act(async () => root.render(<PluginFrame url="about:blank" title="FX" context={context} visible={false} open={first} onOpenHeard={onOpenHeard} />));
+      await vi.waitFor(() => expect(hellos).toHaveLength(1));
+      expect(hellos[0]!.opened).toEqual({ state: { effect: "impacts/ricochet" } });
+      // Heard, so the app can forget it.
+      expect(onOpenHeard).toHaveBeenLastCalledWith(first);
+      const heard: unknown[] = [];
+      const replies = new Map<number, Record<string, unknown>>();
+      page!.onmessage = ({ data }) => {
+        if (data.event === "open") heard.push(data.state);
+        else if (typeof data.id === "number") replies.set(data.id, data);
+      };
+      // Opened again while loaded, it hears each new opening once.
+      await act(async () => root.render(<PluginFrame url="about:blank" title="FX" context={context} visible={false} open={first} onOpenHeard={onOpenHeard} />));
+      const second = { state: { effect: "trails/comet" } };
+      await act(async () => root.render(<PluginFrame url="about:blank" title="FX" context={context} visible={false} open={second} onOpenHeard={onOpenHeard} />));
+      await vi.waitFor(() => expect(heard).toEqual([{ effect: "trails/comet" }]));
+      expect(onOpenHeard.mock.calls).toEqual([[first], [second]]);
+
+      // A hidden page can't change what the person looks at; a showing one opens its plugin's panels.
+      page!.postMessage({ id: 1, method: "panel.open", params: { panel: "library", state: { tab: "mine" } } });
+      await vi.waitFor(() => expect(replies.get(1)?.error).toContain("isn't showing"));
+      await act(async () => root.render(<PluginFrame url="about:blank" title="FX" context={context} visible open={second} />));
+      page!.postMessage({ id: 2, method: "panel.open", params: { panel: "library", state: { tab: "mine" } } });
+      await vi.waitFor(() => expect(replies.get(2)).toEqual({ id: 2, result: null }));
+      expect(openPanel).toHaveBeenCalledWith("library", { tab: "mine" });
+      page!.postMessage({ id: 3, method: "panel.open", params: { panel: "Library" } });
+      page!.postMessage({ id: 4, method: "panel.open", params: { panel: "main", state: "x".repeat(20_000) } });
+      page!.postMessage({ id: 5, method: "panel.open", params: { panel: "typo" } });
+      await vi.waitFor(() => expect(replies.get(5)?.error).toContain("has no panel named typo"));
+      expect(replies.get(3)?.error).toContain("id of one of the plugin's panels");
+      expect(replies.get(4)?.error).toContain("at most 16,000");
+      expect(openPanel).toHaveBeenCalledTimes(1);
+
+      // A page that loads again doesn't hear an opening it already heard.
+      await act(async () => container.querySelector("iframe.plugin-frame")!.dispatchEvent(new Event("load")));
+      await vi.waitFor(() => expect(hellos).toHaveLength(2));
+      expect(hellos[1]!.opened).toBeUndefined();
+    } finally {
+      post.mockRestore();
+      await act(async () => root.render(<></>));
+    }
+  });
+
+  it("gives the page's bridge what its panel was opened with, and opens its panels", async () => {
+    // A bridge of its own: the page's connects once.
+    vi.resetModules();
+    const { connectPluginFrame } = await import("../src/renderer/plugin-frame.js");
+    const { connect } = await import("../packages/plugin-ui/index.js");
+    const openPanel = vi.fn();
+    const connecting = connect();
+    const connection = connectPluginFrame({
+      postMessage: (data: unknown, _origin: string, ports: MessagePort[]) => window.dispatchEvent(new MessageEvent("message", { source: window, data, ports })),
+    } as unknown as Window, {
+      plugin: { id: "acme/fx", version: "1.0.0", panel: "main" }, locale: "en", capabilities: {}, commands: [],
+      project: () => ({ name: "Game", type: "web-game" }), storage: { get: async () => null, set: async () => {} }, files: NO_FILES,
+      runCommand: async () => null, history: async () => ({ turns: [] }), usage: async () => ({ rows: [] }), toast: () => {}, confirm: async () => false,
+      openPanel, opened: () => ({ state: { effect: "impacts/ricochet" } }),
+    });
+    const host = await connecting;
+    expect(host.opened).toEqual({ effect: "impacts/ricochet" });
+    const heard = new Promise((resolve) => host.on("open", resolve));
+    connection.send({ event: "open", state: { effect: "trails/comet" } });
+    await expect(heard).resolves.toMatchObject({ state: { effect: "trails/comet" } });
+    await expect(host.panels.open("library", { state: { tab: "mine" } })).resolves.toBeNull();
+    await expect(host.panels.open("main")).resolves.toBeNull();
+    expect(openPanel.mock.calls).toEqual([["library", { tab: "mine" }], ["main", undefined]]);
+    connection.close();
+  });
+
+  it("runs a page's assistant through its bridge, handing the page each event of its own run", async () => {
+    const { connectPluginFrame } = await import("../src/renderer/plugin-frame.js");
+    const { connect } = await import("../packages/plugin-ui/index.js");
+    let visible = true;
+    const run = vi.fn(async (request: Record<string, unknown>, onEvent: (event: never) => void, signal: AbortSignal) => {
+      onEvent({ type: "tool", id: "call-1", name: "show_effect", input: { id: "impacts/ricochet" } } as never);
+      if (request.text === "wait") await new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(new Error("Cancelled"))));
+      onEvent({ type: "text", text: "Done." } as never);
+      return { text: "Done.", steps: 2 };
+    });
+    const context = {
+      plugin: { id: "acme/fx", version: "1.0.0", panel: "main" },
+      locale: "en" as const,
+      capabilities: { models: true },
+      commands: [],
+      project: () => ({ name: "Game", type: "web-game" }),
+      storage: { get: async () => null, set: async () => {} },
+      files: NO_FILES,
+      runCommand: async () => null,
+      history: async () => ({ turns: [] }),
+      usage: async () => ({ rows: [] }),
+      toast: () => {},
+      confirm: async () => false,
+      visible: () => visible,
+      assistant: { run, history: async () => [{ role: "user", text: "hi", at: "2026-11-19T00:00:00.000Z" }], clear: vi.fn(async () => {}) },
+    };
+    const connecting = connect();
+    const connection = connectPluginFrame({
+      postMessage: (data: unknown, _origin: string, ports: MessagePort[]) => window.dispatchEvent(new MessageEvent("message", { source: window, data, ports })),
+    } as unknown as Window, context);
+    const host = await connecting;
+    const events: unknown[] = [];
+    await expect(host.assistant.run({ text: "Show ricochet" }, { onEvent: (event: unknown) => events.push(event) })).resolves.toEqual({ text: "Done.", steps: 2 });
+    expect(run.mock.calls[0]![0]).toEqual({ text: "Show ricochet" });
+    expect(events).toEqual([{ type: "tool", id: "call-1", name: "show_effect", input: { id: "impacts/ricochet" } }, { type: "text", text: "Done." }]);
+    await expect(host.assistant.history()).resolves.toEqual([{ role: "user", text: "hi", at: "2026-11-19T00:00:00.000Z" }]);
+    await host.assistant.clear();
+    expect(context.assistant.clear).toHaveBeenCalledTimes(1);
+
+    // The page stops its run with its signal, which reaches the app's.
+    const controller = new AbortController();
+    const waiting = host.assistant.run({ text: "wait" }, { signal: controller.signal });
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2));
+    controller.abort();
+    await expect(waiting).rejects.toThrow();
+    expect((run.mock.calls[1]![2] as AbortSignal).aborted).toBe(true);
+
+    // A hidden panel doesn't spend the person's usage.
+    visible = false;
+    await expect(host.assistant.run({ text: "hi" })).rejects.toThrow(/hidden/);
+    connection.close();
   });
 
   it("uses a plugin's brand colour only where it stands out, and keeps its page from flooding the app", async () => {
@@ -747,7 +1083,7 @@ describe("plugins in the project shell", () => {
     const { PluginFrame } = await import("../src/renderer/plugin-frame.js");
     const fetch = vi.fn(async () => ({ status: 200, statusText: "OK", url: "https://api.example.com/a", headers: {}, body: "hi" }));
     const context = {
-      plugin: { id: "_project/stats", version: "r1", panel: "stats" },
+      plugin: { id: "project/stats", version: "0.1.0", panel: "main" },
       locale: "en" as const,
       capabilities: { net: ["api.example.com"] },
       commands: [],
@@ -1180,6 +1516,8 @@ describe("checkpoints in the project shell", () => {
           )
         : Response.json({ changed: ["b.js"], conflicts: ["a.js"] });
     });
+    // The open file list is what the restore reads again.
+    await openPanel("Code");
     const asked = (route: string) =>
       daemon.requests.filter((request) => request.route.startsWith(route))
         .length;
@@ -1282,6 +1620,8 @@ describe("checkpoints in the project shell", () => {
         });
       return undefined;
     });
+    // The open file list is what the restore reads again.
+    await openPanel("Code");
     await click("2 files changed");
     await click("Undo");
     expect(button("Reapply")).toBeDefined();
@@ -1663,30 +2003,6 @@ describe("checkpoints in the project shell", () => {
     expect(save).toHaveBeenCalledTimes(2);
     expect(exported()).toBe(1);
     expect(document.body.textContent).toContain("Disk full");
-  });
-
-  it("reopens a story's closed Code panel to show a file the chat links to", async () => {
-    const PLAYABLE = path.resolve("src/renderer/playable-editor-workspace.tsx");
-    vi.doMock(PLAYABLE, () => ({ PlayableEditorWorkspace: () => <p>Story editor</p> }));
-    const linked = detail("live-turn");
-    linked.turns[0]!.items[1] = { ...linked.turns[0]!.items[1]!, text: "Edited [the story](story/scenes.json)." } as never;
-    try {
-      await openProject((route) => route === "/projects/project" ? Response.json({
-        id: "project", name: "Test", type: "interactive-story", workspacePath: "/tmp/project",
-        updatedAt: new Date(0).toISOString(), preview: { status: "stopped" },
-      }) : undefined, linked);
-      // A story offers a canvas too, but its panels belong to the story editor.
-      expect(container.textContent).toContain("Story editor");
-      const codeTab = () => [...container.querySelectorAll('[role="tab"]')].find((tab) => tab.getAttribute("aria-label") === "Code");
-      expect(codeTab()).toBeDefined();
-      await click("Close Code");
-      expect(codeTab()).toBeUndefined();
-      await act(async () => container.querySelector<HTMLAnchorElement>(".workspace-file-link")!.click());
-      await settle();
-      expect(codeTab()?.getAttribute("aria-selected")).toBe("true");
-    } finally {
-      vi.doUnmock(PLAYABLE);
-    }
   });
 
   it("publishes from the top bar's Publish menu, or exports the web build there after saving", async () => {

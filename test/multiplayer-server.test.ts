@@ -8,8 +8,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { compileGame, createMultiplayerServer, defineGame, defineRealtimeGame, MemoryGameDataStore, startDevServer } from "@ohmygame/server";
 import { resolveGameAdapter, type GameAdapter } from "@ohmygame/server/adapters";
 import { inspectGameRules, loadRulesDefinition } from "../packages/server/src/dev.js";
+import { RoomStore } from "../packages/server/src/store.js";
 import { createBuiltInAdapter, createBuiltInAdapters, gomokuRules } from "@ohmygame/games";
-import { MultiplayerClient } from "../src/renderer/multiplayer-client.js";
+import { MultiplayerClient } from "@ohmygame/game-sdk/multiplayer";
 import { isGomokuState } from "@ohmygame/games/gomoku";
 import { LocalMultiplayerRuntime } from "../src/daemon/local-multiplayer.js";
 import { FakePeerConnection } from "./fake-peer-connection.js";
@@ -22,7 +23,7 @@ import {
   type SnapshotDelta,
   type TurnCommand,
   type TurnCommandResult,
-} from "@ohmygame/sdk/protocol";
+} from "@ohmygame/game-sdk/protocol";
 
 const config: MultiplayerManifestConfig = {
   enabled: true,
@@ -268,7 +269,7 @@ describe("multiplayer service over HTTP and WebSocket", () => {
 
   it("lets a game's publisher register its deployment, which plays at once and outlives a restart", async () => {
     await service.stop();
-    const owners = new Map([["owner-token", "game-1"]]);
+    const owners = new Map([["owner-token", "game-1"], ["rules-owner", "game-2"]]);
     const start = () => {
       service = createMultiplayerServer({
         deployments: [],
@@ -304,6 +305,10 @@ describe("multiplayer service over HTTP and WebSocket", () => {
     expect((await register("game-1", "owner-token", { ...settings, maxClients: 2 })).status).toBe(201);
     expect((await register("game-1", "owner-token", { ...settings, maxClients: 4 })).status).toBe(409);
     expect((await register("game-1", "owner-token", { ...settings, code: "evil" })).status).toBe(400);
+    // A game's own rules run in its players' browsers, so the service registers their
+    // deployments without having the rules.
+    expect((await register("game-2", "rules-owner", { ...settings, adapterId: "host" })).status).toBe(201);
+    expect((await register("game-2", "rules-owner", { mode: "realtime", adapterId: "lockstep", tickMs: 50, maxClients: 4, roomPolicy: "drop-in", reconnectSeconds: 15 })).status).toBe(201);
     // Its rooms open at once, and the deployment survives a restart.
     const [first] = await match(deployment);
     expect(first.snapshot!.state.phase).toBe("playing");
@@ -1374,7 +1379,7 @@ export default defineGame({
     await mkdir(path.dirname(rulesFile));
     // A one-row snake: it keeps its heading in G, a dash jumps it forward once, reaching the
     // wall wins the round, and wins carry over to the next round.
-    await writeFile(rulesFile, `import { defineRealtimeGame } from "@ohmygame/sdk";
+    await writeFile(rulesFile, `import { defineRealtimeGame } from "@ohmygame/game-sdk";
 type Snake = { x: number; dir: "none" | "left" | "right" };
 export default defineRealtimeGame({
   players: { min: 1, max: 4 },
@@ -1576,6 +1581,134 @@ export default defineRealtimeGame({
     } finally {
       owner.dispose();
       guest.dispose();
+    }
+  });
+
+  /** Two players in a started hosted turn-based room: the owner hosts and moves first. */
+  async function hostedTurns(deploymentId: string) {
+    const rules = defineGame({
+      players: { min: 2, max: 2 },
+      setup: () => ({ turns: 0 }),
+      moves: { pass(G) { G.turns++; } },
+    });
+    const manifest = await hostedService({ deploymentId });
+    const results: TurnCommandResult[] = [];
+    const player = () => new MultiplayerClient({ manifest, rules, allowLocalhost: true, storage: memoryStorage(), identityStorage: memoryStorage() }, {
+      onCommandResult: (result) => results.push(result),
+    });
+    const owner = player();
+    const guest = player();
+    const dispose = () => { owner.dispose(); guest.dispose(); };
+    try {
+      await owner.createRoom();
+      await wait(() => expect(owner.roomCode).toMatch(/^[A-F0-9]{16}$/));
+      await guest.joinRoom({ roomCode: owner.roomCode });
+      await wait(() => expect(owner.hosting).toBe(true));
+      owner.sendCommand("start");
+      await wait(() => expect(guest.snapshot?.state.phase).toBe("playing"));
+      await wait(() => expect(owner.snapshot?.state.currentPlayerId).toBe(owner.playerId));
+    } catch (cause) {
+      dispose();
+      throw cause;
+    }
+    return { owner, guest, results, dispose };
+  }
+
+  it("answers a command sent twice with one result while the hosting player applies it", async () => {
+    const { owner, guest, results, dispose } = await hostedTurns("turns-resent");
+    try {
+      // A page resends a command it has no answer for when it reconnects, so the room can
+      // hold two copies of one command before the hosting player has applied the first.
+      const resent: TurnCommand = { commandId: randomUUID(), expectedSequence: owner.snapshot!.sequence, type: "action", payload: { action: "pass" } };
+      const room = (owner as unknown as { room: Room }).room;
+      room.send("command", resent);
+      room.send("command", resent);
+      await wait(() => expect(results.filter((result) => result.commandId === resent.commandId)).toHaveLength(2));
+      const [first, second] = results.filter((result) => result.commandId === resent.commandId);
+      expect(first).toMatchObject({ accepted: true, sequence: resent.expectedSequence + 1 });
+      expect(second).toEqual(first);
+      await wait(() => expect(guest.snapshot?.state.game).toMatchObject({ turns: 1 }));
+
+      guest.moves.pass();
+      await wait(() => expect(owner.snapshot?.state.game).toMatchObject({ turns: 2 }));
+      await wait(() => expect(guest.snapshot?.state.game).toMatchObject({ turns: 2 }));
+
+      // A refusal from the hosting player's rules is one answer too.
+      const refused: TurnCommand = { ...resent, commandId: randomUUID(), expectedSequence: guest.snapshot!.sequence };
+      const guestRoom = (guest as unknown as { room: Room }).room;
+      guestRoom.send("command", refused);
+      guestRoom.send("command", refused);
+      await wait(() => expect(results.filter((result) => result.commandId === refused.commandId)).toHaveLength(2));
+      const [refusal, again] = results.filter((result) => result.commandId === refused.commandId);
+      expect(refusal).toMatchObject({ accepted: false, error: { code: "not_your_turn" } });
+      expect(again).toEqual(refusal);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("plays on in a hosted room after a command it cannot save", async () => {
+    const { owner, guest, dispose } = await hostedTurns("turns-unsaved");
+    // Neither the command nor its refusal can be saved; the next command is still applied.
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const save = vi.spyOn(RoomStore.prototype, "save");
+    const unsaved = () => { throw new Error("The disk is full."); };
+    save.mockImplementationOnce(unsaved).mockImplementationOnce(unsaved);
+    try {
+      owner.moves.pass();
+      await wait(() => expect(errors.mock.calls.map(([message]) => message)).toEqual(["A request to the hosting player failed"]));
+      expect(guest.snapshot!.state.game).toMatchObject({ turns: 0 });
+      owner.moves.pass();
+      await wait(() => expect(guest.snapshot?.state.game).toMatchObject({ turns: 1 }));
+    } finally {
+      save.mockRestore();
+      errors.mockRestore();
+      dispose();
+    }
+  });
+
+  it("holds a turn that runs out while no player can run the rules, and times it out once one is back", async () => {
+    const rules = defineGame({
+      players: { min: 2, max: 2 },
+      turnSeconds: 0.5,
+      setup: () => ({ turns: 0 }),
+      moves: { pass(G) { G.turns++; } },
+    });
+    const manifest = await hostedService({ deploymentId: "turns-unhosted" });
+    const ownerStorage = memoryStorage();
+    const ownerIdentity = memoryStorage();
+    const owner = new MultiplayerClient({ manifest, rules, allowLocalhost: true, storage: ownerStorage, identityStorage: ownerIdentity });
+    const guest = new MultiplayerClient({ manifest, rules, allowLocalhost: true, storage: memoryStorage(), identityStorage: memoryStorage() });
+    let restored: MultiplayerClient | undefined;
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await owner.createRoom();
+      await wait(() => expect(owner.roomCode).toMatch(/^[A-F0-9]{16}$/));
+      await guest.joinRoom({ roomCode: owner.roomCode });
+      await wait(() => expect(owner.hosting).toBe(true));
+      owner.sendCommand("start");
+      await wait(() => expect(guest.snapshot?.state.phase).toBe("playing"));
+      const first = guest.snapshot!.state.currentPlayerId;
+      const guestId = guest.playerId!;
+
+      // Both pages close mid-match: their seats stay for them, and the turn runs out
+      // with no page to run the rules, so it waits instead of failing every second.
+      owner.dispose();
+      guest.dispose();
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      expect(errors.mock.calls.filter(([message]) => String(message).includes("could not apply"))).toEqual([]);
+
+      // The owner comes back, runs the rules again and the overdue turn times out.
+      restored = new MultiplayerClient({ manifest, rules, allowLocalhost: true, storage: ownerStorage, identityStorage: ownerIdentity });
+      expect(await restored.reconnect()).toBe(true);
+      await wait(() => expect(restored!.hosting).toBe(true));
+      await wait(() => expect(restored!.snapshot?.state.currentPlayerId).not.toBe(first));
+      expect([owner.playerId, guestId]).toContain(restored.snapshot!.state.currentPlayerId);
+    } finally {
+      errors.mockRestore();
+      owner.dispose();
+      guest.dispose();
+      restored?.dispose();
     }
   });
 

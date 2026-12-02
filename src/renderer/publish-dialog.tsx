@@ -1,9 +1,10 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import type { ProjectCoverMode, ProjectState, PublicationState } from "../shared/contracts.js";
-import { ApiError, communityGameNameAvailability, getExploreGameCover, getMyCommunityGames, getProjectCover, getProjectCoverState, setCommunityGameName, setProjectCoverMode, setProjectCover } from "./api.js";
-import { GAME_NAME_MAX_LENGTH, GAME_NAME_PATTERN, gameShareUrl, hasGamePage, normalizeGameName, readableUrl, withRename, type GameNameAvailability, type GameRename } from "../shared/publish-v1.js";
+import { ApiError, communityGameNameAvailability, getExploreGameCover, getMyCommunityGames, getProjectCover, getProjectCoverState, getPublishContents, setCommunityGameName, setProjectCoverMode, setProjectCover } from "./api.js";
+import { GAME_NAME_MAX_LENGTH, GAME_NAME_PATTERN, gameShareUrl, hasGamePage, normalizeGameName, PUBLISH_ARTIFACT_MAX_BYTES, readableUrl, withRename, type GameNameAvailability, type GameRename, type PublishContents } from "../shared/publish-v1.js";
+import { formatBytes } from "./format-bytes.js";
 import { imageToWebP } from "./image.js";
-import { Check, Copy, ExternalLink, Image, InfoCircle, LoaderCircle, Pencil, RefreshCw, Upload, X } from "./icons.js";
+import { Check, ChevronRight, Copy, ExternalLink, Image, InfoCircle, Spinner, Pencil, Upload, X } from "./icons.js";
 import { Button, Field, IconButton, Input, Switch, Textarea } from "./ui/index.js";
 import { localDebug, useOptionalAuth } from "./auth.js";
 import { gameHash } from "./routes.js";
@@ -181,7 +182,7 @@ export function PublishDialog({ project, publishing, justPublished = false, init
     <section ref={dialog} className="ui-dialog ui-dialog-md publish-dialog" role="dialog" aria-modal="true" aria-busy={busy} aria-labelledby={titleId} tabIndex={-1}>
       <div className="ui-dialog-head">
         <h2 id={titleId} className="ui-dialog-title">{publication ? justPublished ? t("publish.gamePublished") : t("publish.publishedGame") : project.publication ? t("publish.update") : t("publish.publishGame")}</h2>
-        <IconButton size="sm" label={t("common.close")} className="ui-dialog-close" disabled={busy} onClick={onClose}><X size={16} /></IconButton>
+        <IconButton size="sm" label={t("common.close")} className="ui-dialog-close" disabled={busy} onClick={onClose}><X size="md" /></IconButton>
       </div>
       {publication ? <div className="ui-dialog-body"><PublicationDetails
         publication={publication}
@@ -205,8 +206,8 @@ export function PublishDialog({ project, publishing, justPublished = false, init
               </span>
             </div>
             <label htmlFor={coverInputId} className="publish-cover-preview">
-              {coverUrl ? <img src={coverUrl} alt={t("publish.coverPreview")} /> : <span className="publish-cover-empty">{coverLoading ? <LoaderCircle className="spin" size={20} /> : <Image size={20} />}{coverLoading ? t("publish.loadingCover") : coverMode === "custom" ? t("publish.noCover") : t("publish.autoCaptured")}</span>}
-              <span className="publish-cover-action"><Upload size={14} />{t("publish.replaceCover")}</span>
+              {coverUrl ? <img src={coverUrl} alt={t("publish.coverPreview")} /> : <span className="publish-cover-empty">{coverLoading ? <Spinner size="lg" /> : <Image size="lg" />}{coverLoading ? t("publish.loadingCover") : coverMode === "custom" ? t("publish.noCover") : t("publish.autoCaptured")}</span>}
+              <span className="publish-cover-action"><Upload size="sm" />{t("publish.replaceCover")}</span>
             </label>
             <input id={coverInputId} hidden type="file" accept="image/png,image/jpeg,image/webp" disabled={busy || coverLoading} onChange={(event) => {
               void selectCover(event.target.files?.[0]);
@@ -214,19 +215,20 @@ export function PublishDialog({ project, publishing, justPublished = false, init
             }} />
             {pendingCover ? <div className="publish-cover-controls">
               <Button size="sm" variant="ghost" disabled={busy} onClick={() => { setPendingCover(undefined); setError(undefined); setCoverNotice(undefined); }}>{t("publish.cancelSelection")}</Button>
-              <Button size="sm" variant="primary" disabled={busy} icon={coverOperation === "apply" ? <LoaderCircle className="spin" size={14} /> : <Check size={14} />} onClick={() => void applyCover()}>{t("publish.applyCoverButton")}</Button>
+              <Button size="sm" variant="primary" disabled={busy} icon={coverOperation === "apply" ? <Spinner size="sm" /> : <Check size="sm" />} onClick={() => void applyCover()}>{t("publish.applyCoverButton")}</Button>
             </div> : null}
             <p className={`publish-cover-status${pendingCover || coverNotice ? "" : " visually-hidden"}`} role="status">{pendingCover ? t("publish.applyCover") : coverNotice}</p>
             {project.publication ? <p className="publish-cover-status">{t("publish.localCover")}</p> : null}
           </div>
           <Field label={t("common.name")}>{(props) => <Input {...props} ref={titleInput} value={title} maxLength={200} disabled={busy} required onChange={(event) => setTitle(event.target.value)} />}</Field>
           <Field label={t("publish.description")}>{(props) => <Textarea {...props} value={description} maxLength={2000} disabled={busy} rows={4} placeholder={t("publish.descriptionPlaceholder")} onChange={(event) => setDescription(event.target.value)} />}</Field>
+          <PublishContentsSummary projectId={project.id} />
           {localDebug ? <LocalPublishNotice /> : null}
           {error ? <p className="publish-error" role="alert">{error}</p> : null}
         </div>
         <div className="ui-dialog-footer">
           <Button disabled={busy} onClick={onClose}>{t("common.close")}</Button>
-          <Button variant="primary" type="submit" aria-label={submitLabel} disabled={busy || coverLoading || Boolean(pendingCover) || !title.trim()} icon={busy ? <LoaderCircle className="spin" size={14} /> : <Upload size={14} />}><span role={busy ? "status" : undefined}>{submitLabel}</span></Button>
+          <Button variant="primary" type="submit" aria-label={submitLabel} disabled={busy || coverLoading || Boolean(pendingCover) || !title.trim()} icon={busy ? <Spinner size="sm" /> : <Upload size="sm" />}><span role={busy ? "status" : undefined}>{submitLabel}</span></Button>
         </div>
       </form>}
     </section>
@@ -313,11 +315,11 @@ export function PublicationDetails({ publication: initialPublication, name, just
 
   return <div className="publication-details">
     <div className="publication-summary">
-      {coverUrl ? <img src={coverUrl} alt={t("publish.gameCover")} /> : <Check className="publication-check" size={22} />}
+      {coverUrl ? <img src={coverUrl} alt={t("publish.gameCover")} /> : <Check className="publication-check" size="lg" />}
       <div>
         <h3>{publication.title ?? name}</h3>
         {justPublished ? <p role="status">{t("publish.success")}</p> : null}
-        <time dateTime={publication.publishedAt} title={t("publish.lastPublished")}><RefreshCw size={12} aria-hidden="true" />{publicationTime(publication.publishedAt)}</time>
+        <time dateTime={publication.publishedAt}>{t("publish.lastPublished")} · {publicationTime(publication.publishedAt)}</time>
       </div>
     </div>
     {publication.gameId.startsWith("local-") ? <LocalPublishNotice /> : null}
@@ -335,17 +337,17 @@ export function PublicationDetails({ publication: initialPublication, name, just
       <label htmlFor={linkId}>{t("community.link")}</label>
       <div>
         <Input id={linkId} readOnly value={readableUrl(shareUrl)} onFocus={(event) => event.currentTarget.select()} />
-        {canRename ? <IconButton label={t("publish.changeName")} title={t("publish.changeName")} onClick={() => setRenaming(true)}><Pencil size={16} /></IconButton> : null}
+        {canRename ? <IconButton label={t("publish.changeName")} title={t("publish.changeName")} onClick={() => setRenaming(true)}><Pencil size="md" /></IconButton> : null}
         <IconButton label={t("publish.copyLink")} title={copied ? t("publish.linkCopied") : t("publish.copyLink")} onClick={() => void copyLink()}>
-          {copied ? <Check size={16} /> : <Copy size={16} />}
+          {copied ? <Check size="md" /> : <Copy size="md" />}
         </IconButton>
-        <a className="ui-icon-button ui-icon-button-md" href={shareUrl} target="_blank" rel="noopener noreferrer" title={t("publish.openGame")} aria-label={t("publish.openGame")}><ExternalLink size={16} /></a>
+        <a className="ui-icon-button ui-icon-button-md" href={shareUrl} target="_blank" rel="noopener noreferrer" title={t("publish.openGame")} aria-label={t("publish.openGame")}><ExternalLink size="md" /></a>
       </div>
       <p className={`publication-copy-status${copyError ? " is-error" : ""}`} role={copyError ? "alert" : "status"}>{copyError ? t("publish.copyFailed") : copied ? t("publish.linkCopied") : ""}</p>
     </div>}
     <div className="publication-secondary-actions">
       <a href={profileUrl ?? gameHash(publication.gameId)} onClick={onClose}>{profileUrl ? t("community.viewOnProfile") : t("publish.viewInCommunity")}</a>
-      <Button size="sm" icon={<Upload size={14} />} onClick={onUpdate}>{t("publish.update")}</Button>
+      <Button size="sm" icon={<Upload size="sm" />} onClick={onUpdate}>{t("publish.update")}</Button>
     </div>
   </div>;
 }
@@ -354,6 +356,44 @@ export function PublicationDetails({ publication: initialPublication, name, just
 type NameCheck = { name: string; status: "checking" | "available" | "error" | NonNullable<GameNameAvailability["reason"]> };
 
 /** Edits the name at the end of the game's page address. The address before keeps leading to it. */
+/** How big the game is as it publishes, what makes it so, and media it may not need. */
+function PublishContentsSummary({ projectId }: { projectId: string }) {
+  // Undefined while it loads; null when it couldn't be read, which publishing will say more about.
+  const [contents, setContents] = useState<PublishContents | null>();
+  useEffect(() => {
+    let active = true;
+    setContents(undefined);
+    getPublishContents(projectId).then((value) => { if (active) setContents(value); }, () => { if (active) setContents(null); });
+    return () => { active = false; };
+  }, [projectId]);
+  if (contents === null) return null;
+  return <PublishContentsReport contents={contents} />;
+}
+
+export function PublishContentsReport({ contents }: { contents: PublishContents | undefined }) {
+  const heading = <span className="publish-cover-label">{t("publish.contents")}</span>;
+  if (!contents) return <div className="publish-contents">{heading}<p className="publish-cover-status" role="status">{t("publish.contentsLoading")}</p></div>;
+  if (contents.source === "pending") return <div className="publish-contents">{heading}<p className="publish-cover-status">{t("publish.contentsPending")}</p></div>;
+  const over = contents.bytes > PUBLISH_ARTIFACT_MAX_BYTES;
+  const list = (entries: PublishContents["largest"]) => <ul>{entries.map((entry) => <li key={entry.path}><span title={entry.path}>{entry.path}</span><span>{formatBytes(entry.bytes)}</span></li>)}</ul>;
+  return <div className="publish-contents">
+    <div className="publish-contents-heading">{heading}<span>{t("publish.contentsSize", { count: contents.files, size: formatBytes(contents.bytes) })}</span></div>
+    <div className={`publish-contents-meter${over ? " over" : ""}`} role="meter" aria-label={t("publish.contents")} aria-valuemin={0} aria-valuemax={PUBLISH_ARTIFACT_MAX_BYTES} aria-valuenow={Math.min(contents.bytes, PUBLISH_ARTIFACT_MAX_BYTES)} aria-valuetext={formatBytes(contents.bytes)}>
+      <span style={{ width: `${Math.min(100, (contents.bytes / PUBLISH_ARTIFACT_MAX_BYTES) * 100)}%` }} />
+    </div>
+    {contents.source === "build" ? <p className="publish-cover-status">{t("publish.contentsFromBuild")}</p> : null}
+    {over ? <p className="publish-contents-notice">{t("publish.contentsOverLimit", { limit: formatBytes(PUBLISH_ARTIFACT_MAX_BYTES) })}</p> : null}
+    {contents.files ? <details className="publish-contents-details">
+      <summary><ChevronRight size="xs" aria-hidden="true" />{t("publish.contentsLargest")}</summary>
+      {list(contents.largest)}
+      <span className="publish-contents-subheading">{t("publish.contentsFolders")}</span>
+      {list(contents.folders)}
+    </details> : null}
+    {/* Only worth saying when there are images to treat. */}
+    {contents.largest.some((file) => /\.(png|jpe?g)$/i.test(file.path)) ? <p className="publish-cover-status">{t("publish.contentsOptimized")}</p> : null}
+  </div>;
+}
+
 function GameNameField({ publication, signedIn, requestAccessToken, onCancel, onRenamed }: {
   publication: PublicationState;
   signedIn: boolean;
@@ -453,9 +493,9 @@ function GameNameField({ publication, signedIn, requestAccessToken, onCancel, on
           onCancel();
         }}
       />
-      <IconButton label={t("common.cancel")} title={t("common.cancel")} disabled={saving} onClick={onCancel}><X size={16} /></IconButton>
+      <IconButton label={t("common.cancel")} title={t("common.cancel")} disabled={saving} onClick={onCancel}><X size="md" /></IconButton>
       <IconButton type="submit" label={t("publish.saveName")} title={t("publish.saveName")} disabled={saving || blocked}>
-        {saving ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />}
+        {saving ? <Spinner size="md" /> : <Check size="md" />}
       </IconButton>
     </div>
     <p id={statusId} className={`publication-copy-status${status.error ? " is-error" : ""}`} role={status.error ? "alert" : "status"}>{status.text}</p>
@@ -471,7 +511,7 @@ function nameErrorMessage(cause: unknown): string {
 }
 
 function LocalPublishNotice() {
-  return <p className="publish-local-notice"><InfoCircle size={15} /><span>{t("publish.localDebug")}</span></p>;
+  return <p className="publish-local-notice"><InfoCircle size="sm" /><span>{t("publish.localDebug")}</span></p>;
 }
 
 function publicationTime(value: string): string {

@@ -123,7 +123,7 @@ function setup(
   };
   manager = new AgentManager(events, {
     createSession,
-    activeToolNames: (_project, mode, session) =>
+    activeToolNames: (mode, session) =>
       projectPiToolNames(
         mode,
         [],
@@ -197,6 +197,88 @@ describe("coding agent sessions", () => {
       }
     },
   );
+
+  it.each(["", "Done"] as const)("keeps a recovered retry out of history (final text: %j)", async (text) => {
+    const { manager, project, conversation, received, sessionManager } = setup([
+      async (_input, sink) => {
+        if (text) sink.text("answer", "D");
+        sink.retryStart!({ attempt: 2, maxAttempts: 5, errorMessage: "Reconnecting... 2/5" });
+        if (text) {
+          sink.retryRecovered!();
+          sink.text("answer", "one");
+        }
+        return { status: "completed" };
+      },
+    ]);
+    try {
+      await expect(manager.prompt(project, conversation, "work").result).resolves.toBe("completed");
+      const retryStatuses = received.flatMap((event) =>
+        (event.type === "item.started" || event.type === "item.completed") && event.data.item.type === "retry"
+          ? [event.data.item.status] : []);
+      expect(retryStatuses).toEqual(["inProgress", "completed"]);
+      const assistants = items(sessionManager).filter((item) => item.type === "agentMessage");
+      expect(assistants.map(({ status, text }) => ({ status, text }))).toEqual(text ? [{ status: "completed", text }] : []);
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it.each([
+    { retried: false, stopped: false },
+    { retried: true, stopped: false },
+    { retried: false, stopped: true },
+    { retried: true, stopped: true },
+  ])("reports a native error before settlement (retried: $retried, stopped: $stopped)", async ({ retried, stopped }) => {
+    const notificationError = "Connection reset";
+    const finalError = "Connection refused";
+    let activeSignal: AbortSignal;
+    let finish!: () => void;
+    const waiting = new Promise<void>((resolve) => { finish = resolve; });
+    const { manager, project, conversation, received, sessionManager } = setup([
+      async (_input, sink, signal) => {
+        activeSignal = signal;
+        if (retried) sink.retryStart!({ attempt: 2, errorMessage: "Reconnecting... 2/5" });
+        sink.error!(notificationError);
+        await waiting;
+        return signal.aborted ? { status: "aborted" } : { status: "failed", error: finalError };
+      },
+    ]);
+    try {
+      const run = manager.prompt(project, conversation, "work");
+      const settled = stopped
+        ? expect(run.result).resolves.toBe("cancelled")
+        : expect(run.result).rejects.toThrow(finalError);
+      await vi.waitFor(() => expect(received).toContainEqual(expect.objectContaining({
+        type: "item.completed",
+        data: { item: expect.objectContaining({
+          type: retried ? "retry" : "agentMessage",
+          status: "failed",
+          error: expect.objectContaining({ message: notificationError }),
+        }) },
+      })));
+      expect(received.some((event) => event.type === "agent.error")).toBe(false);
+      expect(items(sessionManager).some((item) => item.type === "agentMessage")).toBe(false);
+      if (stopped) {
+        const cancellation = manager.cancel(project.id, conversation.summary.id, run.turnId);
+        await vi.waitFor(() => expect(activeSignal.aborted).toBe(true));
+        finish();
+        await cancellation;
+      } else finish();
+      await settled;
+      const failures = items(sessionManager).filter((item) => item.type === "agentMessage" && item.status === "failed");
+      expect(failures).toEqual(stopped ? [] : [expect.objectContaining({ error: expect.objectContaining({ message: finalError }) })]);
+      if (retried || stopped) {
+        const transient = received.findLast((event) => event.type === "item.completed" && (retried
+          ? event.data.item.type === "retry" : event.data.item.id === `${run.turnId}:status`));
+        expect(transient).toMatchObject({ data: { item: stopped
+          ? { status: "completed" }
+          : { status: "failed", error: { message: finalError } } } });
+      }
+    } finally {
+      finish();
+      await manager.close();
+    }
+  });
 
   it("releases changed runtime settings after a busy run and resumes on the next one", async () => {
     let finish!: () => void;
@@ -819,7 +901,7 @@ describe("coding agent sessions", () => {
       text: "Done",
       status: "completed",
     });
-    // What the turn spent is kept apart from the messages, for Settings → Account.
+    // What the turn spent is kept apart from the messages, for Settings → Usage.
     expect(
       sessionManager
         .getEntries()
@@ -958,7 +1040,7 @@ describe("coding agent sessions", () => {
     await expect(run.result).rejects.toThrow("not signed in");
     expect(
       received.find((event) => event.type === "agent.error")?.data,
-    ).toEqual({ error: "Claude Code exited with code 1: not signed in", diagnostics: { provider: "claude-code-cli", model: "sonnet" } });
+    ).toEqual({ error: "Claude Code exited with code 1: not signed in", code: "authentication_failed", diagnostics: { provider: "claude-code-cli", model: "sonnet" } });
   });
 
   it("asks the person each time the agent asks, and passes always allowing back to the agent", async () => {
@@ -1161,13 +1243,28 @@ describe("coding agent sessions", () => {
     ).toBe("codex-1");
   });
 
-  it("marks planning turns read-only from the tools OhMyGame allows", async () => {
-    const { manager, project, conversation, drivers } = setup([
-      async () => ({ status: "completed" }),
+  it("plans in the agent's own plan mode and shows the plan it proposes", async () => {
+    const { manager, project, conversation, sessionManager, drivers, received } = setup([
+      async (_input, sink) => {
+        sink.proposedPlan("plan-1", "# Boss fight\n1. Add the boss");
+        sink.textDone("a", "The plan is ready.");
+        return { status: "completed" };
+      },
     ]);
     await manager.prompt(project, conversation, "plan it", [], [], "planning")
       .result;
-    expect(drivers[0]!.inputs[0]!.readOnly).toBe(true);
+    // The turn is read-only, and the agent gets only the person's message: it plans in its own mode.
+    expect(drivers[0]!.inputs[0]).toMatchObject({ readOnly: true, text: "plan it" });
+    const stored = items(sessionManager);
+    expect(stored.filter((item) => item.type === "proposedPlan")).toEqual([
+      expect.objectContaining({ markdown: "# Boss fight\n1. Add the boss" }),
+    ]);
+    expect(stored.flatMap((item) => item.type === "userMessage" ? [item.text] : [])).toEqual(["plan it"]);
+    // Another agent that takes the conversation over hears the plan too.
+    expect(handoffSummary(sessionManager.getBranch())).toContain("Proposed plan: # Boss fight\n1. Add the boss");
+    // The conversation shows it as it arrives.
+    expect(received.flatMap((event) => event.type === "item.completed" && event.data.item.type === "proposedPlan" ? [event.data.item.markdown] : []))
+      .toEqual(["# Boss fight\n1. Add the boss"]);
   });
 });
 
@@ -1179,14 +1276,18 @@ it("hands the agent the Skills a message names, leaving the message as written",
     sessionManager: SessionManager.inMemory("/tmp/native-skills"),
     toolNames: [],
     requestUserInput: async () => { throw new Error("Unexpected user input request"); }, requestApproval: async () => "deny",
-    skills: () => [{ name: "review", description: "" }, { name: "map-design", description: "" }],
+    skills: () => [{ name: "review", description: "" }, { name: "map-design", description: "" }, { name: "start", description: "", fromProject: true }],
+    projectSkills: [{ name: "start", description: "", file: "/game/.codex/skills/start/SKILL.md", userOnly: false }],
     createDriver: () => driver,
   });
   await session.prompt("Use $map-design, then $review. It costs $5 and $unknown");
   await session.prompt("No Skills here");
-  expect(driver.inputs.map(({ text, skills }) => ({ text, skills }))).toEqual([
-    { text: "Use $map-design, then $review. It costs $5 and $unknown", skills: ["map-design", "review"] },
-    { text: "No Skills here", skills: undefined },
+  await session.prompt("$start with $review");
+  expect(driver.inputs.map(({ text, skills, projectSkills }) => ({ text, skills, projectSkills }))).toEqual([
+    { text: "Use $map-design, then $review. It costs $5 and $unknown", skills: ["map-design", "review"], projectSkills: undefined },
+    { text: "No Skills here", skills: undefined, projectSkills: undefined },
+    // The project's own go apart, for the agent to start as it reads them.
+    { text: "$start with $review", skills: ["review"], projectSkills: [{ name: "start", description: "", file: "/game/.codex/skills/start/SKILL.md", userOnly: false }] },
   ]);
 });
 

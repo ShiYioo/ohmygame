@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import {
   chmod,
   copyFile,
@@ -15,6 +16,11 @@ import { AGENT_RUNTIME_DEFINITIONS } from "../src/daemon/agent-runtimes/definiti
 import { resolveBinary, runCli } from "../src/daemon/agent-runtimes/discovery.js";
 import * as environment from "../src/daemon/agent-runtimes/environment.js";
 import { AgentRuntimeService } from "../src/daemon/agent-runtimes/service.js";
+
+vi.mock("node:child_process", async (original) => {
+  const actual = await original<typeof import("node:child_process")>();
+  return { ...actual, execFile: vi.fn(actual.execFile) };
+});
 
 let root: string;
 let shellPathFile: string;
@@ -43,6 +49,7 @@ printf '__OHMYGAME_PATH__%s__OHMYGAME_PATH__' "$(/bin/cat '${shellPathFile}')"
   vi.stubEnv("SHELL", shell);
   vi.spyOn(os, "homedir").mockReturnValue(home);
   vi.spyOn(environment, "commonBinaryDirectories").mockReturnValue([]);
+  vi.spyOn(environment, "windowsStorePackageRoots").mockResolvedValue([]);
   // Keep the real app-relative paths, but never inspect the developer's installs.
   bundled = AGENT_RUNTIME_DEFINITIONS["codex-cli"].bundledPaths!.darwin!.map(
     (entry) => ({
@@ -329,6 +336,108 @@ it.skipIf(process.platform !== "win32").each([".cmd", ".CMD"])(
 );
 
 it.skipIf(process.platform !== "win32")(
+  "finds a Windows Claude Code npm shim and accepts it when chosen",
+  async () => {
+    const bin = path.join(root, "npm prefix with spaces");
+    const binary = path.join(
+      bin,
+      "node_modules",
+      "@anthropic-ai",
+      "claude-code",
+      "bin",
+      "claude.exe",
+    );
+    await mkdir(path.dirname(binary), { recursive: true });
+    await copyFile(process.execPath, binary);
+    vi.stubEnv("PATH", bin);
+    expect(await resolveBinary("claude-code-cli")).toBeUndefined();
+    const shim = path.join(bin, "claude.cmd");
+    await writeFile(
+      shim,
+      '@ECHO off\r\nSETLOCAL\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n',
+    );
+    expect(await resolveBinary("claude-code-cli")).toMatchObject({
+      path: shim,
+      source: "path",
+    });
+    expect(await resolveBinary("claude-code-cli", shim)).toMatchObject({
+      path: shim,
+      source: "manual",
+    });
+    const result = await runCli(
+      shim,
+      ["--version"],
+      environment.agentEnvironment("claude-code-cli", shim),
+    );
+    expect(result.code).toBe(0);
+    expect(result.stdout.trim().replace(/^v/, "")).toBe(
+      process.versions.bun ?? process.versions.node,
+    );
+
+    const powershellShim = path.join(bin, "claude.ps1");
+    await writeFile(powershellShim, `& '${binary}' $args\r\n`);
+    expect(await resolveBinary("claude-code-cli", powershellShim)).toBeUndefined();
+    await writeFile(shim, "@echo Not an npm shim\r\n");
+    expect(await resolveBinary("claude-code-cli")).toBeUndefined();
+    expect(await resolveBinary("claude-code-cli", shim)).toBeUndefined();
+  },
+);
+
+it.skipIf(process.platform !== "win32")(
+  "lets a chosen Windows Claude Code npm shim start and update",
+  async () => {
+    const instance = await service();
+    const bin = path.join(root, "npm prefix with spaces");
+    const shim = path.join(bin, "claude.cmd");
+    await mkdir(bin, { recursive: true });
+    // The package's own launcher, as older releases ship instead of an .exe.
+    await copyFile(process.execPath, path.join(bin, "node.exe"));
+    const entry = path.join(
+      bin,
+      "node_modules",
+      "@anthropic-ai",
+      "claude-code",
+      "cli.js",
+    );
+    await mkdir(path.dirname(entry), { recursive: true });
+    await writeFile(
+      entry,
+      `import { writeSync } from "node:fs";
+if (process.argv[2] === "--version") writeSync(1, "2.1.326 (Claude Code)\\n");
+else writeSync(1, JSON.stringify(process.argv.slice(2)));
+`,
+    );
+    await writeFile(
+      shim,
+      '@ECHO off\r\nSET "_prog=%dp0%\\node.exe"\r\n"%_prog%" "%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*\r\n',
+    );
+    vi.stubEnv("PATH", bin);
+    expect(
+      await instance.update("claude-code-cli", { binaryPath: shim }),
+    ).toMatchObject({ installed: true, binaryPath: shim });
+    expect(await instance.status("claude-code-cli")).toMatchObject({
+      installed: true,
+      version: "2.1.326",
+    });
+    const args = ["auth", "status", 'quote"and&symbols'];
+    const result = await runCli(
+      shim,
+      args,
+      environment.agentEnvironment("claude-code-cli", shim),
+    );
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual(args);
+    const signature = (await resolveBinary("claude-code-cli", shim))!.signature;
+    await writeFile(entry, `import { writeSync } from "node:fs";
+if (process.argv[2] === "--version") writeSync(1, "2.1.400 (Claude Code)\\n");
+`);
+    expect(
+      (await resolveBinary("claude-code-cli", shim))!.signature,
+    ).not.toBe(signature);
+  },
+);
+
+it.skipIf(process.platform !== "win32")(
   "discovers a versioned Windows desktop installation outside PATH",
   async () => {
     AGENT_RUNTIME_DEFINITIONS["codex-cli"].bundledPaths = {};
@@ -348,6 +457,62 @@ it.skipIf(process.platform !== "win32")(
       path: binary,
       source: "codex-app",
     });
+  },
+);
+
+it.skipIf(process.platform !== "win32")(
+  "discovers the Codex inside the Store package, which cannot be listed",
+  async () => {
+    AGENT_RUNTIME_DEFINITIONS["codex-cli"].bundledPaths = {};
+    vi.stubEnv("LOCALAPPDATA", path.join(root, "local"));
+    vi.mocked(environment.windowsStorePackageRoots).mockResolvedValue([
+      path.join(root, "WindowsApps", "OpenAI.Codex_1.2.3.0_x64__abc"),
+    ]);
+    const binary = path.join(
+      root,
+      "WindowsApps",
+      "OpenAI.Codex_1.2.3.0_x64__abc",
+      "app",
+      "resources",
+      "codex.exe",
+    );
+    await mkdir(path.dirname(binary), { recursive: true });
+    await copyFile(process.execPath, binary);
+    expect(await resolveBinary("codex-cli")).toMatchObject({
+      path: binary,
+      source: "codex-app",
+    });
+  },
+);
+
+it.skipIf(process.platform !== "win32")(
+  "reads only the matching Store packages' folders from the registry",
+  async () => {
+    const sep = path.sep;
+    const base = `HKEY_CURRENT_USER${sep}Packages`;
+    const key = (name: string) => `${base}${sep}${name}`;
+    vi.mocked(execFile).mockImplementation(((
+      _command: unknown,
+      args: string[],
+      _options: unknown,
+      callback: (error: null, stdout: string) => void,
+    ) => {
+      const lines = args.includes("/v")
+        ? [
+            `    PackageRootFolder    REG_SZ    C:${sep}Apps${sep}${args[1]!.split(sep).at(-1)}`,
+          ]
+        : [
+            key("OpenAI.Codex_1.0.0_x64__abc"),
+            key("OpenAI.CodexPrimaryRuntime.v1_x64__def"),
+            key("Microsoft.App_x64__ghi"),
+          ];
+      setImmediate(() => callback(null, lines.join("\r\n")));
+      return { stdin: null } as never;
+    }) as unknown as typeof execFile);
+    vi.mocked(environment.windowsStorePackageRoots).mockRestore();
+    expect(await environment.windowsStorePackageRoots("OpenAI.Codex_", true)).toEqual([
+      `C:${sep}Apps${sep}OpenAI.Codex_1.0.0_x64__abc`,
+    ]);
   },
 );
 

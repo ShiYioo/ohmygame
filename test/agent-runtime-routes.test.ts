@@ -9,6 +9,9 @@ import { AgentRuntimeService } from "../src/daemon/agent-runtimes/service.js";
 import { AgentRuntimeSettingsStore } from "../src/daemon/agent-runtimes/settings.js";
 import { ensureOhMyGamePiEnvironment } from "../src/daemon/pi-agent.js";
 import { createApp } from "../src/daemon/app.js";
+import { ProviderImages } from "../src/daemon/provider-images.js";
+import { ProviderVideos } from "../src/daemon/provider-videos.js";
+import { ProviderAudio } from "../src/daemon/audio-generation.js";
 import type { ConversationInstructions } from "../src/shared/agent-instructions.js";
 import * as codexPool from "../src/daemon/agent-runtimes/codex-server-pool.js";
 import * as environment from "../src/daemon/agent-runtimes/environment.js";
@@ -48,7 +51,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const message = JSON.parse(line);
   if (message.type !== "control_request") return;
   const response = message.request.subtype === "list_models"
-    ? { models: [{ value: "sonnet", displayName: "Sonnet", supportsEffort: true, supportedEffortLevels: ["low", "high"] }, { value: "haiku", displayName: "Haiku" }] }
+    ? { models: [{ value: "sonnet", displayName: "Sonnet", supportsEffort: true, supportedEffortLevels: ["low", "high"], supportsFastMode: true }, { value: "haiku", displayName: "Haiku" }] }
     : {};
   process.stdout.write(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: message.request_id, response } }) + "\\n");
 });
@@ -104,6 +107,8 @@ async function start(source = FAKE_CLAUDE) {
     dataDirectory,
     piAgentDirectory: path.join(dataDirectory, "pi-agent"),
     accessToken: "app-token",
+    // Naming a project would run more of the fake CLIs' turns than these tests count.
+    generateProjectName: async () => undefined,
   });
   cleanup.push(() => app.close());
   await app.ready();
@@ -194,7 +199,7 @@ describe("coding agent routes", () => {
       id: "acme/fake-acp", version: "1.0.0", engines: { "ohmygame-api": "^2.3.0" }, displayName: "Fake ACP", description: "An ACP agent",
       capabilities: { processes: ["fake-acp"] },
       contributes: { agents: [
-        { id: "fake", title: "Fake ACP", icon: "./fake.svg", command: "fake-acp", args: ["--acp", "--note=a b"], loginCommand: "fake-acp login" },
+        { id: "fake", title: "Fake ACP", icon: "./fake.svg", command: "fake-acp", args: ["--acp", "--note=a b"], loginCommand: "fake-acp login", sealed: { args: ["--acp", "--sealed"], env: { FAKE_TOOLS: "none" } } },
         { id: "plain", title: "Plain ACP", command: "fake-acp" },
       ] },
     }));
@@ -222,7 +227,8 @@ describe("coding agent routes", () => {
     const status = await call<AgentRuntimeStatus>("PATCH", `/agent-runtimes/${id}`, { binaryPath: executable, enabled: true, permissionMode: "default" });
     expect(status.body).toMatchObject({ installed: true, version: "1.2.3", enabled: true, permissionMode: "default", diagnostics: [], launch: `${executable} --acp "--note=a b"` });
     const catalog = (await call<AgentModelCatalog>("GET", "/models?runtimes=1")).body;
-    expect(catalog.models.find((model) => model.provider === id)).toMatchObject({ id: "fake-model", name: "Fake model", providerName: "Fake ACP" });
+    // Its declared no-tools launch lets it answer outside conversations too.
+    expect(catalog.models.find((model) => model.provider === id)).toMatchObject({ id: "fake-model", name: "Fake model", providerName: "Fake ACP", standalone: true });
     expect((await call("POST", `/agent-runtimes/${id}/login`)).body).toEqual({ command: "fake-acp login" });
 
     const project = (await call<ProjectState>("POST", "/projects", {})).body;
@@ -245,8 +251,11 @@ describe("coding agent routes", () => {
     const earlierBase = `/projects/${project.id}/conversations/${earlier.id}`;
     expect((await call<ConversationDetail>("GET", earlierBase)).body.settings.model).toBeUndefined();
     await call("PATCH", "/agent-runtimes/claude-code-cli", { binaryPath: claude, enabled: true });
-    expect((await call<AgentModelCatalog>("GET", "/models?runtimes=1")).body.models[0]).toMatchObject({ provider: "claude-code-cli", id: "sonnet" });
+    const listed = (await call<AgentModelCatalog>("GET", "/models?runtimes=1")).body;
+    expect(listed.models[0]).toMatchObject({ provider: "claude-code-cli", id: "sonnet" });
     const sonnet = { provider: "claude-code-cli", id: "sonnet" };
+    // It also answers canvas text, with no Pi model to prefer.
+    expect(listed.textDefaultModel).toEqual(sonnet);
 
     const created = (await call<ConversationSummary>("POST", `/projects/${project.id}/conversations`, {})).body;
     expect((await call<ConversationDetail>("GET", `/projects/${project.id}/conversations/${created.id}`)).body.settings.model).toEqual(sonnet);
@@ -515,6 +524,9 @@ describe("coding agent routes", () => {
     expect(instructions.kind === "coding-agent" && instructions.text).toContain("Do not create or change files for casual conversation");
     // With what every coding agent hears about OhMyGame's tools.
     expect(instructions.kind === "coding-agent" && instructions.text).toContain("come from its ohmygame tool server");
+    const images = vi.spyOn(ProviderImages.prototype, "catalog");
+    const videos = vi.spyOn(ProviderVideos.prototype, "catalog");
+    const audio = vi.spyOn(ProviderAudio.prototype, "catalog");
     const turn = (prompt: string) => call<{ turnId: string }>("POST", `${base}/turns`, { prompt });
     const wait = () => vi.waitFor(async () => expect((await call<ConversationDetail>("GET", base)).body.agent.status).toBe("idle"));
     expect((await turn("Hello")).status).toBe(202);
@@ -543,7 +555,15 @@ describe("coding agent routes", () => {
     expect((await turn("Continue after deletion")).status).toBe(202);
     await wait();
     const records = (await readFile(`${codex}.log`, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
-    const lastTurn = records.filter((record) => record.method === "turn/start").at(-1);
+    const turns = records.filter((record) => record.method === "turn/start");
+    expect(turns.slice(0, 2).map((turn) => turn.params.input)).toEqual([
+      [{ type: "text", text: "Hello", text_elements: [] }],
+      [{ type: "text", text: "hold busy", text_elements: [] }],
+    ]);
+    expect(images).not.toHaveBeenCalled();
+    expect(videos).not.toHaveBeenCalled();
+    expect(audio).not.toHaveBeenCalled();
+    const lastTurn = turns.at(-1);
     expect(lastTurn.home).not.toBe(profile.configDirectory);
     expect(JSON.stringify(lastTurn.params.input)).toContain("conversation-handoff");
     expect(records.filter((record) => record.home === lastTurn.home && record.method === "thread/resume")).toHaveLength(0);
@@ -935,20 +955,15 @@ describe("coding agent routes", () => {
 
     // Due while OhMyGame was closed, it comes back as missed and isn't sent on startup.
     await schedule("Due while closed", Date.now() + 200);
-    // One due after the restart, in a conversation not opened since, waits for the plan saved in its session.
-    await schedule("Waits for the plan", Date.now() + 1_000);
     await app.close();
     await pause(300);
-    const stored = new ConversationManager();
-    stored.open(project, (await stored.get(project, id))!).appendCustomEntry("ohmygame-plan", { mode: "awaiting_approval", plan: { title: "Plan", steps: [] } });
     const reopened = createApp({ dataDirectory, piAgentDirectory: path.join(dataDirectory, "pi-agent"), accessToken: "app-token" });
     cleanup.push(() => reopened.close());
     await reopened.ready();
     await pause(1_500);
     expect(await log()).not.toContain("Due while closed");
-    expect(await log()).not.toContain("Waits for the plan");
     const detail = await reopened.inject({ method: "GET", url: base, headers: { authorization: "Bearer app-token" } });
-    expect((JSON.parse(detail.body) as ConversationDetail).scheduledMessages).toMatchObject([{ prompt: "Due while closed", missed: true }, { prompt: "Waits for the plan" }]);
+    expect((JSON.parse(detail.body) as ConversationDetail).scheduledMessages).toMatchObject([{ prompt: "Due while closed", missed: true }]);
   });
 
   it.skipIf(process.platform === "win32")("accepts models returned by Claude initialize without requesting list_models", async () => {
@@ -1037,38 +1052,47 @@ describe("coding agent routes", () => {
     ).not.toBe("claude-code-cli");
   });
 
-  it.skipIf(process.platform === "win32")("preserves stored native effort while model discovery is still loading on reload", async () => {
-    const responseLine = FAKE_CLAUDE.split("\n").find((line) =>
-      line.includes("process.stdout.write"),
-    )!;
-    const slow = FAKE_CLAUDE.replace(
-      responseLine,
-      `setTimeout(() => { ${responseLine} }, 2400);`,
-    );
+  it.skipIf(process.platform === "win32")("returns saved native settings and a partial catalog while the CLI is blocked", async () => {
+    const responseLine = FAKE_CLAUDE.split("\n").find((line) => line.includes("process.stdout.write"))!;
+    const slow = FAKE_CLAUDE.replace(responseLine, `
+      const gate = process.argv[1] + ".block-models";
+      const send = () => { ${responseLine} };
+      if (message.request.subtype === "list_models" && require("node:fs").existsSync(gate)) {
+        const retry = setInterval(() => {
+          if (require("node:fs").existsSync(gate)) return;
+          clearInterval(retry);
+          send();
+        }, 20);
+      } else send();
+    `);
     const { call, claude } = await start(slow);
-    await call("PATCH", "/agent-runtimes/claude-code-cli", {
-      binaryPath: claude,
-      enabled: true,
-    });
-    const project = await call<{ id: string }>("POST", "/projects", {
-      name: "Slow native models",
-      type: "general",
-    });
-    const created = await call<{ id: string }>(
-      "POST",
-      `/projects/${project.body.id}/conversations`,
-      {
-        model: { provider: "claude-code-cli", id: "sonnet" },
-        nativeReasoningLevel: "high",
-      },
-    );
-    await call("POST", "/agent-runtimes/claude-code-cli/recheck");
-    const loaded = await call<{ settings: { nativeReasoningLevel?: string } }>(
-      "GET",
-      `/projects/${project.body.id}/conversations/${created.body.id}`,
-    );
-    expect(loaded.body.settings.nativeReasoningLevel).toBe("high");
-  }, 15_000);
+    await call("PATCH", "/agent-runtimes/claude-code-cli", { binaryPath: claude, enabled: true });
+    const project = await call<ProjectState>("POST", "/projects", { name: "Slow native models" });
+    const model = { provider: "claude-code-cli", id: "sonnet" };
+    const created = await call<ConversationSummary>("POST", `/projects/${project.body.id}/conversations`, { model, nativeReasoningLevel: "high" });
+    const gate = `${claude}.block-models`;
+    await writeFile(gate, "");
+    const status = vi.spyOn(AgentRuntimeService.prototype, "status");
+    const loadModel = vi.spyOn(AgentRuntimeService.prototype, "model");
+    const recheck = call("POST", "/agent-runtimes/claude-code-cli/recheck");
+    const list = "/models?runtimes=1&background=1";
+    try {
+      await vi.waitFor(() => expect(status).toHaveBeenCalledWith("claude-code-cli", true));
+      const loaded = await call<ConversationDetail>("GET", `/projects/${project.body.id}/conversations/${created.body.id}`);
+      expect(loaded.body.settings).toMatchObject({ model, nativeReasoningLevel: "high" });
+      expect(loadModel).not.toHaveBeenCalled();
+
+      const cold = await call<AgentModelCatalog>("GET", list);
+      expect(cold.body.loadingRuntimes).toContain("claude-code-cli");
+      expect(cold.body.models.some((model) => model.provider === "claude-code-cli")).toBe(false);
+    } finally {
+      await rm(gate);
+      await recheck;
+    }
+    const warm = await call<AgentModelCatalog>("GET", list);
+    expect(warm.body.models).toContainEqual(expect.objectContaining(model));
+    expect(warm.body.loadingRuntimes ?? []).not.toContain("claude-code-cli");
+  });
 
   it.skipIf(process.platform === "win32")("reports each agent's installation, sign-in and billing, and keeps the person's choices", async () => {
     const { call, claude } = await start();
@@ -1150,6 +1174,8 @@ describe("coding agent routes", () => {
         providerName: "Claude Code",
         reasoningLevels: [],
         nativeReasoningLevels: ["low", "high"],
+        fastMode: true,
+        standalone: true,
       },
       {
         provider: "claude-code-cli",
@@ -1158,6 +1184,7 @@ describe("coding agent routes", () => {
         providerName: "Claude Code",
         reasoningLevels: [],
         nativeReasoningLevels: [],
+        standalone: true,
       },
     ]);
 
@@ -1197,6 +1224,24 @@ describe("coding agent routes", () => {
       model: { provider: "claude-code-cli", id: "sonnet" },
       nativeReasoningLevel: "high",
     });
+    // Fast mode stays with the conversation's model and keeps the effort.
+    const fast = await call(
+      "PUT",
+      `/projects/${project.body.id}/conversations/${conversation.body.id}/fast-mode`,
+      { enabled: true },
+    );
+    expect(fast.body).toEqual({
+      model: { provider: "claude-code-cli", id: "sonnet" },
+      nativeReasoningLevel: "high",
+      fastMode: true,
+    });
+    expect(
+      (await call<{ settings: unknown }>("GET", `/projects/${project.body.id}/conversations/${conversation.body.id}`)).body.settings,
+    ).toEqual({
+      model: { provider: "claude-code-cli", id: "sonnet" },
+      nativeReasoningLevel: "high",
+      fastMode: true,
+    });
     const switched = await call(
       "PUT",
       `/projects/${project.body.id}/conversations/${conversation.body.id}/model`,
@@ -1205,6 +1250,15 @@ describe("coding agent routes", () => {
     expect(switched.body).toEqual({
       model: { provider: "claude-code-cli", id: "haiku" },
     });
+    expect(
+      (
+        await call(
+          "PUT",
+          `/projects/${project.body.id}/conversations/${conversation.body.id}/fast-mode`,
+          { enabled: true },
+        )
+      ).status,
+    ).toBe(400);
     expect(
       (
         await call(

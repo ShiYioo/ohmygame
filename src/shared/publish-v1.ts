@@ -6,6 +6,28 @@ export const PUBLISH_GAME_COVER_PATH = "__ohmygame/cover.webp";
 
 export type PublishListingStatus = "listed" | "unlisted";
 
+/** A file or folder in what publishes, and its size in bytes before packing. */
+export interface PublishContentsEntry {
+  path: string;
+  bytes: number;
+}
+
+/** What publishing a game would package, read without building it. */
+export interface PublishContents {
+  /**
+   * `files`: the game's own files, as they publish. `build`: a game with a
+   * build script, from its last build. `pending`: what publishes is known
+   * only once it is built.
+   */
+  source: "files" | "build" | "pending";
+  bytes: number;
+  files: number;
+  /** The top-level folders and files, largest first. */
+  folders: PublishContentsEntry[];
+  /** The largest files. */
+  largest: PublishContentsEntry[];
+}
+
 export interface CommunityAuthor {
   id: string;
   displayName: string;
@@ -73,6 +95,31 @@ export interface CommunityGameStats {
   viewCount: number;
   likeCount: number;
   liked?: boolean;
+  /** Comments that are not deleted. Like responses and older Cloud services leave it out. */
+  commentCount?: number;
+}
+
+export const COMMUNITY_COMMENT_MAX_LENGTH = 500;
+
+export interface CommunityComment {
+  id: string;
+  /** Plain text: show it as text, never as HTML. */
+  body: string;
+  createdAt: string;
+  /** The commenter as they were when they wrote it. */
+  author: CommunityAuthor;
+}
+
+export interface CommunityCommentPage {
+  /** Newest first. */
+  comments: CommunityComment[];
+  /** Reads older comments; absent on the last page. */
+  nextCursor?: string;
+}
+
+export interface CreateCommunityCommentResult {
+  comment: CommunityComment;
+  commentCount: number;
 }
 
 export interface ManagedCommunityGame extends PublishCommunityGame {

@@ -50,8 +50,10 @@ export interface AvailableProjectType {
   title: string;
   description?: string;
   preview?: ProjectTypeContribution["preview"];
-  /** For plugin types: the plugin and the version new projects use. */
-  plugin?: { id: string; version: string };
+  /** For plugin types: the plugin and the version new projects use, with its icon and package digest. */
+  plugin?: { id: string; version: string; icon?: string; revision?: string };
+  /** The type brings a picture for its card, served at /plugins/:id/project-types/:type/cover. */
+  cover?: boolean;
   /** Whether new projects of it start from files or from the plugin's hook. */
   creates?: "template" | "hook";
   /** What the type's plugin asks for that the person hasn't allowed; creating a project of it allows that. */
@@ -63,7 +65,6 @@ const CORE_TITLES: Record<
   Record<PluginLocale, string>
 > = {
   general: { en: "General", "zh-CN": "通用" },
-  "interactive-story": { en: "Interactive story", "zh-CN": "互动故事" },
 };
 
 /** Builds can take minutes; a build that takes longer is stopped. */
@@ -120,7 +121,8 @@ export async function availableProjectTypes(
             }
           : {}),
         preview: type.preview,
-        plugin: { id: newest.id, version: newest.version },
+        plugin: { id: newest.id, version: newest.version, ...(newest.manifest.icon ? { icon: newest.manifest.icon } : {}), revision: newest.digest },
+        ...(type.cover ? { cover: true } : {}),
         creates: type.template ? "template" : hasCreate ? "hook" : "template",
         ...(asks.length ? { asks } : {}),
       });
@@ -141,7 +143,8 @@ export async function recognizeProjectTypes(
   const matches: AvailableProjectType[] = [];
   for (const type of await availableProjectTypes(services)) {
     if (!type.plugin) continue;
-    const entry = services.index.get(type.plugin.id, type.plugin.version)!;
+    const entry = services.index.get(type.plugin.id, type.plugin.version);
+    if (!entry) continue;
     const files =
       contribution(entry, type.id.slice(type.plugin.id.length + 1))?.recognize
         ?.files ?? [];
@@ -154,7 +157,7 @@ export async function recognizeProjectTypes(
         return Boolean(stats?.isFile());
       }),
     );
-    if (present.every(Boolean)) matches.push(type);
+    if (present.every(Boolean) && services.index.get(entry.id) === entry) matches.push(type);
   }
   return matches;
 }
@@ -191,7 +194,7 @@ export async function createTypedProject({
   folder: string;
   type: string;
   name: string;
-  /** Other plugins the project starts with, at exact versions. */
+  /** Installed packages selected when creating the project. */
   plugins?: Record<string, string>;
   services: PluginServices;
   signal?: AbortSignal;
@@ -265,17 +268,14 @@ export async function adoptTypedProject({
     throw new Error(
       `The folder's ${PROJECT_FILE_NAME} is invalid: ${existing.issues.slice(0, 3).join("; ")}`,
     );
-  const named = existing?.ok ? existing.file.plugins?.[owner] : undefined;
-  let version = typeof named === "string" ? named : undefined;
   if (existing?.ok) {
     if (existing.file.type !== type)
       throw new Error(
         `The folder's ${PROJECT_FILE_NAME} says it is ${existing.file.type}`,
       );
-    if (!version || !services.index.get(owner, version))
-      throw unavailable(
-        `The folder's ${PROJECT_FILE_NAME} asks for ${owner}${version ? ` ${version}` : ""}, which is not installed`,
-      );
+    const entry = services.index.get(owner);
+    if (!entry || !contribution(entry, type.slice(owner.length + 1)))
+      throw unavailable(`Install a version of ${owner} that provides ${type}`);
   } else {
     if (
       !(await recognizeProjectTypes(key, services)).some(
@@ -283,13 +283,13 @@ export async function adoptTypedProject({
       )
     )
       throw new Error(`The folder doesn't look like a ${type} project`);
-    version = services.index.get(owner)!.version;
     // Created only if still missing: a file another writer made meanwhile is
     // the folder's own and is never replaced.
     try {
       await writeFile(
         path.join(key, PROJECT_FILE_NAME),
-        `${JSON.stringify({ $schema: PROJECT_FILE_SCHEMA_URL, type, plugins: { [owner]: version } }, null, 2)}\n`,
+        // An exact version, as `writeProjectFile` keeps it for older releases.
+        `${JSON.stringify({ $schema: PROJECT_FILE_SCHEMA_URL, type, plugins: { [owner]: services.index.get(owner)!.version } }, null, 2)}\n`,
         { flag: "wx" },
       );
     } catch (error) {
@@ -300,14 +300,6 @@ export async function adoptTypedProject({
       throw error;
     }
   }
-  // Choosing the type is the person's choice for this folder: its plugin is
-  // allowed here at the pinned version. Other plugins the file asks for still
-  // wait for approval, and install consent still applies.
-  await services.grants.approve(
-    key,
-    owner,
-    capabilityGrants(services.index.get(owner, version)!.manifest),
-  );
   await services.changed(folder);
 }
 
@@ -333,7 +325,7 @@ export function projectKind(type: AvailableProjectType): {
   };
 }
 
-/** The record for a folder whose `ohmygame.json` names a plugin type, from the version it pins. */
+/** The record for a folder whose `ohmygame.json` names a plugin type, from the plugin it uses. */
 export async function projectKindAt(
   folder: string,
   services: PluginServices,
@@ -342,8 +334,7 @@ export async function projectKindAt(
   const read = await readProjectFile(folder);
   if (!read?.ok) return undefined;
   const owner = projectTypePlugin(read.file.type);
-  const version = owner ? read.file.plugins?.[owner] : undefined;
-  const entry = owner && typeof version === "string" ? services.index.get(owner, version) : undefined;
+  const entry = owner ? await services.carried(folder, owner) ?? services.index.get(owner) : undefined;
   const contributed = entry
     ? contribution(entry, read.file.type.slice(owner!.length + 1))
     : undefined;
@@ -356,26 +347,9 @@ export async function projectKindAt(
   });
 }
 
-/** How the folder's game is previewed, from its type in `ohmygame.json`. */
-export async function projectPreviewMode(
-  folder: string,
-  services: PluginServices,
-): Promise<ProjectTypeContribution["preview"] | undefined> {
-  await services.ready();
-  const read = await readProjectFile(folder).catch(() => undefined);
-  if (!read?.ok) return undefined;
-  const owner = projectTypePlugin(read.file.type);
-  const version = owner ? read.file.plugins?.[owner] : undefined;
-  const entry =
-    owner && typeof version === "string" ? services.index.get(owner, version) : undefined;
-  return entry
-    ? contribution(entry, read.file.type.slice(owner!.length + 1))?.preview
-    : undefined;
-}
-
 /**
  * The game `game_use` opens through the project's type: a `"native"` type
- * that declares `gameUse`, in the version the project pins, while its plugin
+ * that declares `gameUse`, while its plugin
  * is on and allowed there. `provider` is the type, `publisher/name:type`.
  */
 export async function projectGameUse(
@@ -436,7 +410,7 @@ export async function buildWebPreview({
   signal?: AbortSignal;
   onProgress?: (message: string) => void;
 }): Promise<{ directory: string; entry: string } | undefined> {
-  if ((await projectPreviewMode(folder, services)) !== "web-build")
+  if ((await projectKindAt(folder, services))?.pluginType?.preview !== "web-build")
     return undefined;
   const resolved = await services.resolve(folder);
   if (!resolved.ok || !resolved.file) return undefined;

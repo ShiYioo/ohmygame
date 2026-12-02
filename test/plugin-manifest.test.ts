@@ -125,6 +125,32 @@ describe("plugin manifest", () => {
     expect(ignored({ ...minimal, ui: { accent: { dim: "#00d8c4" } } })).toEqual(["/ui/accent/dim"]);
   });
 
+  it("lets pages that can read the project's files import its modules", () => {
+    const panels = [{ id: "main", title: "Main", area: "center", entry: "./panel/index.html" }];
+    const page = (capabilities: object, withPanels = true, projectModules = ["./fx/"]) => ({
+      ...minimal, icon: "./assets/icon.svg", capabilities, ui: { projectModules },
+      ...(withPanels ? { contributes: { panels } } : {}),
+    });
+    expect(messages(page({ "project.files": "read" }))).toEqual([]);
+    // The page server serves no hidden path.
+    expect(messages(page({ "project.files": "read" }, true, ["./fx/", "./.maker/fx/"]))).toEqual(["/ui/projectModules/1 pages can't import modules from a hidden folder"]);
+    // The folders its pages run code from are asked for, as hosts are.
+    expect(capabilityGrants(page({ "project.files": "read" }, true, ["./fx/", "levels/scripts"]) as never)).toEqual(["modules:fx", "modules:levels/scripts", "project.files:read"]);
+    expect(messages(page({}))).toEqual(["/ui/projectModules pages import the project's modules with the project.files capability"]);
+    expect(messages(page({ "project.files": "read" }, false))).toEqual(["/ui/projectModules only pages import modules, and the plugin has no panels"]);
+  });
+
+  it("opens a panel with a state its page hears, as long as it is small JSON", () => {
+    const panels = [{ id: "main", title: "Main", area: "center", entry: "./panel/index.html" }];
+    const opening = (state: unknown) => ({
+      ...minimal, icon: "./assets/icon.svg",
+      contributes: { panels, commands: [{ id: "ricochet", title: "Show Ricochet", run: { openPanel: "main", state } }] },
+    });
+    expect(messages(opening({ effect: "impacts/ricochet" }))).toEqual([]);
+    expect(messages(opening(undefined))).toEqual([]);
+    expect(messages(opening({ notes: "x".repeat(20_000) }))).toEqual(["/contributes/commands/0/run/state a panel's state is at most 16,000 characters of JSON"]);
+  });
+
   it("keeps panel.toolbar to plugins with a panel and commands without input", () => {
     const panels = [{ id: "main", title: "Main", area: "center", entry: "./panel/index.html" }];
     const toolbar = (run: unknown, withPanels = true) => ({
@@ -137,6 +163,18 @@ describe("plugin manifest", () => {
     expect(messages(toolbar({ native: "go" }))).toEqual([]);
     expect(messages(toolbar({ native: "go", input: "./schemas/go.json" }))).toEqual(["/contributes/commands/0/slots/0/slot a toolbar button has no input to give this command"]);
     expect(messages(toolbar({ native: "go" }, false))).toEqual(["/contributes/commands/0/slots/0/slot panel.toolbar needs a panel"]);
+  });
+
+  it("warns about a settings status row its plugin can't answer, without refusing the plugin", () => {
+    const settings = { groups: [{ rows: [{ widget: "status" }] }] };
+    // Published before this was checked, as Godot 1.0.1 was: it still loads.
+    expect(validatePluginManifest({ ...minimal, contributes: { settings } }).ok).toBe(true);
+    expect(ignored({ ...minimal, contributes: { settings } })).toEqual(["/contributes/settings/groups/0/rows/0"]);
+    const native = { ...minimal, entrypoints: { native: "./index.mjs" }, capabilities: { native: true } };
+    const commands = [{ id: "settings-status", title: "Status", run: { native: "status", changesFiles: false } }];
+    expect(ignored({ ...native, contributes: { commands, settings } })).toEqual([]);
+    // A status read must not change files or build.
+    expect(ignored({ ...native, contributes: { commands: [{ ...commands[0], run: { native: "status" } }], settings } })).toEqual(["/contributes/settings/groups/0/rows/0"]);
   });
 
   it("leaves out fields it doesn't know, and says where", () => {
@@ -185,9 +223,33 @@ describe("plugin manifest", () => {
         },
       }),
     ).toEqual([
-      "/contributes/tools tools run in the native entrypoint",
+      "/contributes/tools tools run in the native entrypoint unless they name the panel that answers them",
       "/contributes/commands/0/run/tool no tool named missing",
     ]);
+    // A tool a panel's page answers needs no native code, only that panel.
+    const panel = { id: "main", title: "Main", area: "right", entry: "./ui/panel.html" };
+    expect(messages({
+      ...minimal,
+      icon: "./icon.png",
+      contributes: { panels: [panel], tools: [{ name: "select", description: "Selects.", input: "./select.json", panel: "main" }] },
+    })).toEqual([]);
+    expect(messages({
+      ...minimal,
+      icon: "./icon.png",
+      contributes: {
+        panels: [panel],
+        tools: [
+          { name: "select", description: "Selects.", input: "./select.json", panel: "other" },
+          { name: "render", description: "Renders.", input: "./render.json" },
+        ],
+      },
+    })).toEqual([
+      "/contributes/tools tools run in the native entrypoint unless they name the panel that answers them",
+      "/contributes/tools/0/panel no panel other",
+    ]);
+    // A panel may wait to be opened rather than open the first time it is offered.
+    expect(messages({ ...minimal, icon: "./icon.png", contributes: { panels: [{ ...panel, opens: "onRequest" }] } })).toEqual([]);
+    expect(messages({ ...minimal, icon: "./icon.png", contributes: { panels: [{ ...panel, opens: "always" }] } })).not.toEqual([]);
     expect(
       messages({
         ...minimal,
@@ -270,6 +332,15 @@ describe("plugin manifest", () => {
     expect(messages(referenceModel({ promptOptionalWithReference: true }))).toContain("/contributes/providers/0/media/image/models/0/promptOptionalWithReference requires maxReferenceImages greater than zero");
     for (const fields of [{ minReferenceImages: 17, maxReferenceImages: 16 }, { maxReferenceImages: 1, maxReferenceImageDimension: 15 }, { maxReferenceImages: 1, maxReferenceImageDimension: 4097 }])
       expect(messages(referenceModel(fields)).length).toBeGreaterThan(0);
+    // API 2.38: a model's own settings and what each reference picture is for.
+    const view = { type: "select", title: "View", default: "side", options: [{ value: "side", title: "Side" }, "low top-down"] };
+    expect(messages(referenceModel({ params: { view, outline: { type: "boolean", title: "Outline" }, frames: { type: "number", title: "Frames", minimum: 4, maximum: 16, default: 8 } } }))).toEqual([]);
+    expect(messages(referenceModel({ maxReferenceImages: 3, referenceImageLabels: ["Lower", "Upper", "Transition"] }))).toEqual([]);
+    expect(messages(referenceModel({ params: { view: { ...view, default: "top" } } }))).toContain("/contributes/providers/0/media/image/models/0/params/view/default must be one of the options");
+    expect(messages(referenceModel({ params: { view: { ...view, options: ["side", { value: "side", title: "Side" }] } } }))).toContain("/contributes/providers/0/media/image/models/0/params/view/options has an option twice");
+    expect(messages(referenceModel({ params: { view: { type: "select", title: "View" } } }))).toContain("/contributes/providers/0/media/image/models/0/params/view/options a select needs options");
+    expect(messages(referenceModel({ maxReferenceImages: 1, referenceImageLabels: ["Lower", "Upper"] }))).toContain("/contributes/providers/0/media/image/models/0/referenceImageLabels must not name more pictures than maxReferenceImages");
+    expect(messages(referenceModel({ params: Object.fromEntries(Array.from({ length: 17 }, (_, index) => [`p${index}`, { type: "text", title: "P" }])) }))).toContain("/contributes/providers/0/media/image/models/0/params at most 16 settings");
     // Audio and 3D: what each model makes and takes.
     const audio = { models: [{ id: "voice", kinds: ["speech"], readsText: true, voices: [{ id: "amy", name: "Amy" }], formats: ["mp3", "wav"] }, { id: "sfx", kinds: ["sound-effect"], minDurationSeconds: 1, maxDurationSeconds: 20 }] };
     for (const channels of [[1], [2], [1, 2], [], [0], [3], [1, 1], ["1"]]) {
@@ -376,6 +447,9 @@ describe("plugin manifest", () => {
     expect(messages({ ...minimal, ...runs, contributes: { agents: [agent] } })).toEqual([]);
     expect(messages({ ...minimal, ...runs, contributes: { agents: [{ ...agent, icon: "./assets/gemini.svg" }] } })).toEqual([]);
     expect(messages({ ...minimal, ...runs, contributes: { agents: [{ ...agent, icon: "./assets/gemini.gif" }] } })).toHaveLength(1);
+    // How it starts with none of its own tools, for answers outside a conversation.
+    expect(messages({ ...minimal, ...runs, contributes: { agents: [{ ...agent, sealed: { args: ["--acp", "--no-tools"], env: { GEMINI_TOOLS: "none" } } }] } })).toEqual([]);
+    expect(messages({ ...minimal, ...runs, contributes: { agents: [{ ...agent, sealed: { env: { "BAD-NAME": "x" } } }] } })).toHaveLength(1);
     expect(messages({ ...minimal, ...runs, contributes: { agents: [agent, agent] } })).toEqual([
       "/contributes/agents/1/id duplicate id gemini",
     ]);
@@ -413,6 +487,12 @@ describe("plugin manifest", () => {
     expect(messages(server({ timeoutSeconds: 3601 }))).toContainEqual(expect.stringContaining("/contributes/mcpServers/0/timeoutSeconds"));
     // A server is a process or an HTTP endpoint, never both.
     expect(messages(server({ url: "https://localhost/mcp" })).length).toBeGreaterThan(0);
+    // How to get it running, for the person: plain text and an https page.
+    expect(messages(server({ setup: "%mcp.setup%", docs: "https://example.com/mcp" }))).toEqual([]);
+    // The guide is prose: a setting it names isn't one the server uses.
+    expect(messages(server({ setup: "Then set ${config.port} to the port it prints." }))).toEqual([]);
+    expect(messages(server({ docs: "http://example.com/mcp" }))).toContainEqual(expect.stringContaining("/contributes/mcpServers/0/docs"));
+    expect(messages(server({ setup: "x".repeat(1001) }))).toContainEqual(expect.stringContaining("/contributes/mcpServers/0/setup"));
   });
 
   it("checks HTTP MCP servers against the hosts the plugin may reach", () => {
@@ -777,6 +857,13 @@ describe("plugin index", () => {
       ),
     ).toContain("Solarized 配色");
     expect(localizePluginString(result.entry, "Plain", "zh-CN")).toBe("Plain");
+  });
+
+  it("leaves out project templates, which plugins no longer give", () => {
+    const templates = [{ id: "studio", title: "Studio", projectType: "general", folder: "./studio/" }];
+    const result = validatePluginManifest({ ...minimal, contributes: { templates } });
+    expect(result.ok && result.manifest).toEqual({ ...minimal, contributes: {} });
+    expect(ignored({ ...minimal, contributes: { templates } })).toEqual(["/contributes/templates"]);
   });
 
   it("indexes a bundled skills plugin", async () => {
@@ -1255,7 +1342,7 @@ describe("plugin releases", () => {
     return { dir, release, sign, services, install, downloads, close: () => services.close() };
   }
 
-  it("installs a signed release side by side and finds newer ones", async () => {
+  it("installs a signed release and finds newer ones", async () => {
     const { release, sign, services, install, close } = await setup();
     try {
       const entry = await install(sign(release));
@@ -1374,10 +1461,17 @@ describe("plugin releases", () => {
       await cp(path.join(BUNDLED, "blender"), path.join(bundled, "blender"), { recursive: true });
       const apart = path.join(dir, "blender");
       await cp(path.join(BUNDLED, "blender"), apart, { recursive: true });
-      await editManifest(apart, (manifest) => (manifest.version = "9.0.0"));
+      // Blender itself waits for its files; these copies apply by themselves.
+      await editManifest(apart, (manifest) => {
+        manifest.version = "9.0.0";
+        delete manifest.activation;
+      });
       await services.index.load();
       // As an earlier version of the app indexed it, before an update replaced the folder.
-      await editManifest(path.join(bundled, "blender"), (manifest) => (manifest.version = "0.1.0"));
+      await editManifest(path.join(bundled, "blender"), (manifest) => {
+        manifest.version = "0.1.0";
+        delete manifest.activation;
+      });
       expect((await services.index.add(path.join(bundled, "blender"))).ok).toBe(true);
       expect((await services.index.add(apart)).ok).toBe(true);
       await editManifest(path.join(bundled, "blender"), (manifest) => (manifest.version = "0.2.0"));
@@ -1417,8 +1511,10 @@ describe("plugin releases", () => {
     const services = new PluginServices({ directory: path.join(dir, "store"), bundled: BUNDLED, bundledOff: ["ohmygame/unity"] });
     try {
       const plugins = async (project?: { type: string; pluginType?: { id: string } }) => (await services.everyProject(project)).map((entry) => entry.id);
-      expect(await plugins()).toEqual(expect.arrayContaining(["ohmygame/blender", "ohmygame/game-studio", "ohmygame/web-game-studio"]));
+      expect(await plugins()).toEqual(expect.arrayContaining(["ohmygame/game-studio", "ohmygame/web-game-studio"]));
       expect(await plugins()).not.toContain("ohmygame/unity");
+      // One that names the files it is for waits for a folder that has them.
+      expect(await plugins()).not.toContain("ohmygame/blender");
       expect(await plugins()).not.toContain("ohmygame/godot");
       expect(await plugins()).toEqual([...await plugins()].sort());
       // By the project's kind, which `ohmygame.json` would call general.
@@ -1429,7 +1525,7 @@ describe("plugin releases", () => {
       // A kind that is a plugin type now matches by either name.
       expect(await plugins({ type: "godot-game", pluginType: { id: "ohmygame/godot:godot-game" } })).toContain("ohmygame/game-studio");
       const skills = await services.everyProjectSkills({ type: "general" });
-      expect(skills.map((skill) => path.basename(path.dirname(skill.path)))).toEqual(expect.arrayContaining(["game-studio", "blender-assets"]));
+      expect(skills.map((skill) => path.basename(path.dirname(skill.path)))).toEqual(expect.arrayContaining(["game-studio"]));
       expect(skills.find((skill) => skill.path.includes("game-studio"))).toMatchObject({ pluginDisplayName: "Game Studio", marketplaceDisplayName: "ohmygame" });
       await services.setEveryProject("ohmygame/game-studio", false);
       expect(await plugins({ type: "general" })).not.toContain("ohmygame/game-studio");
@@ -1444,16 +1540,16 @@ describe("plugin releases", () => {
     const services = new PluginServices({ directory: path.join(dir, "store"), bundled: BUNDLED });
     try {
       await services.ready();
-      const blender = services.index.get("ohmygame/blender")!;
-      const once = (await services.skills(await temporary())).filter((skill) => skill.pluginDisplayName === "Blender");
+      const studio = services.index.get("ohmygame/game-studio")!;
+      const once = (await services.skills(await temporary())).filter((skill) => skill.pluginDisplayName === "Game Studio");
       expect(once.length).toBeGreaterThan(0);
       await mkdir(folder);
-      await writeFile(path.join(folder, "ohmygame.json"), JSON.stringify({ type: "general", plugins: { "ohmygame/blender": blender.version } }));
-      expect((await services.skills(folder)).filter((skill) => skill.pluginDisplayName === "Blender")).toEqual(once);
+      await writeFile(path.join(folder, "ohmygame.json"), JSON.stringify({ type: "general", plugins: { "ohmygame/game-studio": studio.version } }));
+      expect((await services.skills(folder)).filter((skill) => skill.pluginDisplayName === "Game Studio")).toEqual(once);
       // Off in the project, the file says so, since it is on in every project.
-      await services.setProjectPlugin(folder, "ohmygame/blender", false);
-      expect(JSON.parse(await readFile(path.join(folder, "ohmygame.json"), "utf8")).plugins?.["ohmygame/blender"]).toBe(false);
-      expect((await services.skills(folder)).some((skill) => skill.pluginDisplayName === "Blender")).toBe(false);
+      await services.setProjectPlugin(folder, "ohmygame/game-studio", false);
+      expect(JSON.parse(await readFile(path.join(folder, "ohmygame.json"), "utf8")).plugins?.["ohmygame/game-studio"]).toBe(false);
+      expect((await services.skills(folder)).some((skill) => skill.pluginDisplayName === "Game Studio")).toBe(false);
     } finally {
       await services.close();
     }
@@ -1480,7 +1576,7 @@ describe("plugin releases", () => {
     expect(index.get("ohmygame/blender", "2.0.0")).toBeUndefined();
   });
 
-  it("keeps an older version a project names when it asks for more than the newest", async () => {
+  it("reads old project pins as enabled at the current version", async () => {
     const dir = await temporary();
     const folder = path.join(dir, "project");
     const services = new PluginServices({ directory: path.join(dir, "store") });
@@ -1494,17 +1590,20 @@ describe("plugin releases", () => {
         manifest.version = "1.0.0";
         manifest.capabilities = { "project.files": "write" };
       });
-      await editManifest(newer, (manifest) => (manifest.version = "2.0.0"));
+      await editManifest(newer, (manifest) => {
+        manifest.version = "2.0.0";
+        delete manifest.activation;
+      });
       expect((await services.index.add(older)).ok).toBe(true);
       expect((await services.index.add(newer)).ok).toBe(true);
       await mkdir(folder);
       await writeFile(path.join(folder, "ohmygame.json"), JSON.stringify({ type: "general", plugins: { "ohmygame/blender": "1.0.0" } }));
-      // The project runs the version it names, so the newest doesn't apply beside it.
       const resolved = await services.resolve(folder);
-      expect(resolved.ok && resolved.plugins.map((plugin) => [plugin.version, plugin.status])).toEqual([["1.0.0", "needs-consent"]]);
-      expect(await services.skills(folder)).toEqual([]);
+      expect(resolved.ok && resolved.plugins.map((plugin) => [plugin.version, plugin.status])).toEqual([["2.0.0", "active"]]);
+      expect(await services.skills(folder)).not.toEqual([]);
       expect((await services.everyProject({ type: "general" })).map((entry) => entry.version)).toEqual(["2.0.0"]);
-      // Turning it on at its newest follows every project again.
+      // Reading a file does not dirty its workspace. An explicit change can save the current format.
+      expect(JSON.parse(await readFile(path.join(folder, "ohmygame.json"), "utf8")).plugins).toEqual({ "ohmygame/blender": "1.0.0" });
       await services.setProjectPlugin(folder, "ohmygame/blender", true);
       expect(JSON.parse(await readFile(path.join(folder, "ohmygame.json"), "utf8")).plugins).toBeUndefined();
       expect((await services.skills(folder)).length).toBeGreaterThan(0);
@@ -1539,6 +1638,42 @@ describe("plugin releases", () => {
       expect(await readFile(path.join(installed, ".ohmygame-plugin", "plugin.json"), "utf8")).toBe(before);
       await expect(readFile(path.join(installed, "added.txt"))).rejects.toThrow();
       expect((await readdir(services.packagesDirectory)).filter((name) => name.startsWith("."))).toEqual([]);
+
+      // If the installation directory disappears before rollback can restore it,
+      // the backup is still available for recovery.
+      const interrupted = vi.spyOn(services.index, "add").mockImplementationOnce(async (target) => {
+        await rm(path.dirname(target), { recursive: true });
+        throw new Error("index write failed");
+      });
+      await expect(services.installManaged(source)).rejects.toMatchObject({ code: "ENOENT" });
+      interrupted.mockRestore();
+      const backups = (await readdir(services.packagesDirectory)).filter((name) => name.startsWith(".replaced-"));
+      expect(backups).toHaveLength(1);
+      expect(await readFile(path.join(services.packagesDirectory, backups[0]!, ".ohmygame-plugin", "plugin.json"), "utf8")).toBe(before);
+    } finally {
+      await services.close();
+    }
+  });
+
+  it("consolidates a store from before installs replaced older versions", async () => {
+    const dir = await temporary();
+    const services = new PluginServices({ directory: dir });
+    const id = "ohmygame/blender";
+    const packageRoot = (version: string) => path.join(services.packagesDirectory, id, version);
+    try {
+      for (const version of ["1.0.0", "1.1.0", "1.2.0"]) {
+        const root = packageRoot(version);
+        await cp(path.join(BUNDLED, "blender"), root, { recursive: true });
+        await editManifest(root, (manifest) => { manifest.version = version; });
+        expect((await services.index.add(root)).ok).toBe(true);
+      }
+      await rm(packageRoot("1.2.0"), { recursive: true });
+      await services.ready();
+      expect(services.index.versions(id).map((entry) => entry.version)).toEqual(["1.1.0"]);
+      expect(await readdir(path.dirname(packageRoot("1.1.0")))).toEqual(["1.1.0"]);
+      const reloaded = new PluginIndex(path.join(dir, "index.json"));
+      await reloaded.load();
+      expect(reloaded.versions(id).map((entry) => entry.version)).toEqual(["1.1.0"]);
     } finally {
       await services.close();
     }

@@ -11,7 +11,8 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ProjectManager } from "../src/daemon/projects.js";
 import { PluginIndex } from "../src/daemon/plugin-index.js";
 import { BUNDLED_PLUGINS_OFF, PluginServices } from "../src/daemon/plugin-services.js";
 import {
@@ -98,6 +99,22 @@ async function gameStudio() {
   return dir;
 }
 
+/** A plugin with Skills (and, when `native`, code) that says where it's on. */
+async function enginePlugin(id: string, activation: unknown, native = false, command = false) {
+  const dir = path.join(await temporary(), id.replace("/", "-"));
+  await mkdir(path.join(dir, ".ohmygame-plugin"), { recursive: true });
+  await mkdir(path.join(dir, "skills", "engine"), { recursive: true });
+  await writeFile(path.join(dir, "skills", "engine", "SKILL.md"), "---\nname: engine\ndescription: Use the engine.\n---\n");
+  if (native) await writeFile(path.join(dir, "index.js"), "export function activate() {}");
+  await writeFile(path.join(dir, ".ohmygame-plugin", "plugin.json"), JSON.stringify({
+    id, version: "1.0.0", engines: { "ohmygame-api": "^2.0.0" }, displayName: id, description: "An engine.",
+    appliesTo: ["general"], activation,
+    ...(native ? { entrypoints: { native: "./index.js" }, capabilities: { native: true } } : {}),
+    contributes: { skills: "./skills/", ...(command ? { commands: [{ id: "play", title: "Play", run: { prompt: "Play it." } }] } : {}) },
+  }));
+  return dir;
+}
+
 async function setup() {
   const data = await temporary();
   const index = new PluginIndex(path.join(data, "plugin-index.json"));
@@ -137,7 +154,7 @@ const statuses = (
     : resolved;
 
 describe("project file", () => {
-  it("names a core or plugin type, and lists the type's plugin at an exact version", () => {
+  it("names a core or plugin type and enables its provider", () => {
     expect(validateProjectFile({ type: "general" }).ok).toBe(true);
     expect(
       validateProjectFile({
@@ -147,14 +164,15 @@ describe("project file", () => {
     ).toBe(true);
     expect(validateProjectFile({ type: "ohmygame/godot:godot-game" })).toEqual({
       ok: false,
-      issues: ["/plugins must list ohmygame/godot, which provides the type, at a version"],
+      issues: ["/plugins must enable ohmygame/godot, which provides the type"],
     });
     expect(
       validateProjectFile({ type: "general", plugins: { "a/b": "^1.0.0" } }),
     ).toEqual({ ok: false, issues: ["/plugins/a/b must be an exact version, true or false"] });
     // On at the newest version, or off where it is on in every project.
     expect(validateProjectFile({ type: "general", plugins: { "a/b": true, "c/d": false } }).ok).toBe(true);
-    expect(validateProjectFile({ type: "ohmygame/godot:godot-game", plugins: { "ohmygame/godot": true } })).toMatchObject({ ok: false });
+    expect(validateProjectFile({ type: "ohmygame/godot:godot-game", plugins: { "ohmygame/godot": true } })).toMatchObject({ ok: true });
+    expect(validateProjectFile({ type: "ohmygame/godot:godot-game", plugins: { "ohmygame/godot": false } })).toMatchObject({ ok: false });
     expect(validateProjectFile({ type: "web-game" }).ok).toBe(false);
   });
 
@@ -173,13 +191,23 @@ describe("project file", () => {
     ).toBe(true);
     expect(JSON.parse(text)).toMatchObject({
       layout: { future: "setting" },
-      plugins: { "ohmygame/solarized": "1.0.0" },
+      plugins: { "ohmygame/solarized": true },
     });
     expect(await readProjectFile(await temporary())).toBeUndefined();
     // A file an older OhMyGame wrote gets the current schema URL when it is written again.
     await writeFile(path.join(folder, "ohmygame.json"), JSON.stringify({ ...JSON.parse(text), $schema: "https://ohmygame.dev/schema/project-1.json" }));
     await writeProjectFile(folder, (file) => file);
     expect(JSON.parse(await readFile(path.join(folder, "ohmygame.json"), "utf8")).$schema).toBe(PROJECT_FILE_SCHEMA_URL);
+  });
+
+  it("leaves an invalid legacy Story manifest and its settings untouched", async () => {
+    const folder = await temporary();
+    const manifest = path.join(folder, "ohmygame.json");
+    const text = JSON.stringify({ type: "interactive-story", plugins: { "acme/demo": "^1.0.0" } });
+    await writeFile(manifest, text);
+    await expect(new ProjectManager(await temporary()).create(undefined, "web-game", folder)).rejects.toThrow("Invalid Story project file");
+    expect(await readFile(manifest, "utf8")).toBe(text);
+    await expect(stat(path.join(folder, ".ohmygame"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("publishes a JSON Schema that matches its source", async () => {
@@ -192,7 +220,6 @@ describe("project plugins", () => {
     const { data, index, grants, folder } = await setup();
     await clonedProject(folder);
     await grants.consent("ohmygame/godot", ["native", "process:godot", "project.files:write"]);
-    await grants.approve(await projectFolderKey(folder), "ohmygame/godot", ["native", "process:godot", "project.files:write"]);
     expect(statuses(await resolveProjectPlugins({ folder, index, grants }))).toMatchObject({ "ohmygame/godot": "active" });
     const safe = new PluginGrants(path.join(data, "plugin-grants.json"), { safeMode: true });
     await safe.load();
@@ -216,30 +243,16 @@ describe("project plugins", () => {
     }
   });
 
-  it("asks before running what a cloned project requests", async () => {
+  it("runs what a cloned project turns on once the person consented to it, with nothing to allow per folder", async () => {
     const { index, grants, folder } = await setup();
     await clonedProject(folder);
 
     // Installed, but nobody allowed anything yet. One that asks for nothing
-    // has nothing to consent to, but still waits to be allowed in this folder.
+    // has nothing to consent to, so it runs.
     let resolved = await resolveProjectPlugins({ folder, index, grants });
     expect(statuses(resolved)).toEqual({
       "ohmygame/godot": "needs-consent",
-      "ohmygame/game-studio": "needs-approval",
-    });
-
-    // Install consent alone doesn't allow them in this folder.
-    for (const id of ["ohmygame/godot", "ohmygame/game-studio"])
-      await grants.consent(
-        id,
-        id === "ohmygame/godot"
-          ? ["native", "process:godot", "project.files:write"]
-          : [],
-      );
-    resolved = await resolveProjectPlugins({ folder, index, grants });
-    expect(statuses(resolved)).toEqual({
-      "ohmygame/godot": "needs-approval",
-      "ohmygame/game-studio": "needs-approval",
+      "ohmygame/game-studio": "active",
     });
     expect(resolved?.ok && resolved.typeReady).toBe(false);
     expect(resolved?.ok && resolved.plugins[0]).toMatchObject({
@@ -248,13 +261,8 @@ describe("project plugins", () => {
       missing: ["native", "process:godot", "project.files:write"],
     });
 
-    const key = await projectFolderKey(folder);
-    await grants.approve(key, "ohmygame/godot", [
-      "native",
-      "process:godot",
-      "project.files:write",
-    ]);
-    await grants.approve(key, "ohmygame/game-studio", []);
+    // Consent given once, as when installing it, covers this folder too.
+    await grants.consent("ohmygame/godot", ["native", "process:godot", "project.files:write"]);
     resolved = await resolveProjectPlugins({ folder, index, grants });
     expect(statuses(resolved)).toEqual({
       "ohmygame/godot": "active",
@@ -275,10 +283,6 @@ describe("project plugins", () => {
         type: "general",
         plugins: { "ohmygame/game-studio": "1.0.0" },
       });
-      // Not yet allowed in this folder: no Skills.
-      expect(await services.skills(folder)).toEqual([]);
-      await services.grants.consent("ohmygame/game-studio", []);
-      await services.grants.approve(await projectFolderKey(folder), "ohmygame/game-studio", []);
       const skills = await services.skills(folder);
       expect(skills.map((skill) => path.basename(path.dirname(skill.path)))).toEqual([
         "game-foundations",
@@ -299,9 +303,6 @@ describe("project plugins", () => {
       const entry = services.index.get("ohmygame/godot")!;
       const folder = await temporary();
       await writeProjectFile(folder, (file) => file, { type: "general", plugins: { "ohmygame/godot": entry.version } });
-      // Bundled, so it is on everywhere; a General project still approves it itself.
-      expect(await services.mcpServers(folder)).toEqual({});
-      await services.grants.approve(await projectFolderKey(folder), "ohmygame/godot", capabilityGrants(entry.manifest));
       // The timeline knows this name to show Godot's calls as Godot's.
       expect(Object.keys(await services.mcpServers(folder))).toEqual([GODOT_PLUGIN_MCP_SERVER_ID]);
       const server = () => services.mcpServers(folder).then((servers) => Object.values(servers));
@@ -327,11 +328,7 @@ describe("project plugins", () => {
       const entry = services.index.get(UNREAL_PLUGIN)!;
       const folder = await temporary();
       await writeProjectFile(folder, (file) => file, { type: "general", plugins: { [UNREAL_PLUGIN]: entry.version } });
-      // It starts off, and a General project approves it itself.
-      expect(await services.mcpServers(folder)).toEqual({});
-      await services.consent(UNREAL_PLUGIN, capabilityGrants(entry.manifest));
-      expect(await services.mcpServers(folder)).toEqual({});
-      await services.grants.approve(await projectFolderKey(folder), UNREAL_PLUGIN, capabilityGrants(entry.manifest));
+      // Off everywhere until a project names it; the app consents for a plugin it brings.
       // The adapter keeps it on that origin, with OAuth, redirects and URL expansion off.
       expect(Object.values(await services.mcpServers(folder))).toEqual([{
         url: "http://127.0.0.1:8000/mcp",
@@ -350,6 +347,119 @@ describe("project plugins", () => {
     }
   });
 
+  it("turns a plugin on by itself in projects whose folder looks like its engine's, and only there", async () => {
+    const services = new PluginServices({ directory: await temporary() });
+    try {
+      for (const root of [
+        await enginePlugin("acme/unity", { files: ["ProjectSettings/ProjectVersion.txt"] }),
+        await enginePlugin("acme/unreal", { files: ["*.uproject"] }),
+        await enginePlugin("acme/tiles", "project"),
+        await enginePlugin("acme/native-engine", { files: ["engine.cfg"] }, true),
+        await enginePlugin("acme/prompts", { files: ["prompts.cfg"] }, false, true),
+      ]) expect((await services.install(root)).ok).toBe(true);
+      const on = async (folder: string) => {
+        const resolved = await services.resolve(folder);
+        if (!resolved.ok) throw new Error(resolved.issues.join("; "));
+        return Object.fromEntries(resolved.plugins.map((plugin) => [plugin.id, `${plugin.status}${plugin.detected ? " (detected)" : ""}`]));
+      };
+      const plain = await temporary();
+      // Saying where it's on means per project until the person decides, even for Skills alone.
+      expect(await on(plain)).toEqual({});
+      expect(services.onInEveryProject("acme/tiles")).toBe(false);
+      const unity = await temporary();
+      await mkdir(path.join(unity, "ProjectSettings"));
+      await writeFile(path.join(unity, "ProjectSettings", "ProjectVersion.txt"), "m_EditorVersion: 6000.0.30f1");
+      expect(await on(unity)).toEqual({ "acme/unity": "active (detected)" });
+      const unreal = await temporary();
+      await writeFile(path.join(unreal, "Shooter.uproject"), "{}");
+      await writeFile(path.join(unreal, "engine.cfg"), "");
+      // Code it runs still waits for the person to allow it, here and in the folder.
+      await writeFile(path.join(unreal, "prompts.cfg"), "");
+      expect(await on(unreal)).toEqual({ "acme/unreal": "active (detected)", "acme/native-engine": "needs-consent (detected)", "acme/prompts": "active (detected)" });
+      // Matching `*.ext` takes files in any case, and not folders.
+      const shouting = await temporary();
+      await writeFile(path.join(shouting, "Shooter.UPROJECT"), "{}");
+      expect(await on(shouting)).toEqual({ "acme/unreal": "active (detected)" });
+      const folderOnly = await temporary();
+      await mkdir(path.join(folderOnly, "Old.uproject"));
+      expect(await on(folderOnly)).toEqual({});
+      expect(await services.recognizesFolder(unity)).toBe(true);
+      expect(await services.recognizesFolder(plain)).toBe(false);
+      // Turned off in the project, its file says so, and it stays off; turned on again, the file names nothing.
+      await services.setProjectPlugin(unity, "acme/unity", false, { initialType: "general" });
+      expect(await readProjectFile(unity)).toMatchObject({ ok: true, file: { plugins: { "acme/unity": false } } });
+      expect(await on(unity)).toEqual({});
+      await services.setProjectPlugin(unity, "acme/unity", true, { initialType: "general" });
+      expect(await on(unity)).toEqual({ "acme/unity": "active (detected)" });
+      // Code it runs, once allowed here, runs in this folder.
+      await services.setProjectPlugin(unreal, "acme/native-engine", true, { initialType: "general" });
+      expect((await on(unreal))["acme/native-engine"]).toBe("active (detected)");
+      // A project that turned it off keeps it off; the person's choice for every project wins.
+      await writeProjectFile(unity, (file) => ({ ...file, plugins: { "acme/unity": false } }));
+      expect(await on(unity)).toEqual({});
+      await services.setEveryProject("acme/tiles", true);
+      expect(await on(plain)).toEqual({ "acme/tiles": "active" });
+    } finally {
+      await services.close();
+    }
+  });
+
+  it("recognizes an engine's folder by OhMyGame's own engine plugin from before activation", async () => {
+    const services = new PluginServices({ directory: await temporary() });
+    try {
+      expect((await services.install(await enginePlugin("ohmygame/unity", undefined))).ok).toBe(true);
+      const unity = await temporary();
+      await mkdir(path.join(unity, "ProjectSettings"));
+      await writeFile(path.join(unity, "ProjectSettings", "ProjectVersion.txt"), "m_EditorVersion: 6000.0.30f1");
+      expect(await services.recognizesFolder(unity)).toBe(true);
+      expect(await services.recognizesFolder(await temporary())).toBe(false);
+    } finally {
+      await services.close();
+    }
+  });
+
+  it("tests an installed plugin's MCP server with its saved settings, or says why it can't start", async () => {
+    const services = new PluginServices({ directory: await temporary() });
+    try {
+      const root = await temporary();
+      await mkdir(path.join(root, ".ohmygame-plugin"), { recursive: true });
+      await writeFile(path.join(root, ".ohmygame-plugin", "plugin.json"), JSON.stringify({
+        id: "acme/editor", version: "1.0.0", displayName: "Editor", description: "MCP fixture",
+        engines: { "ohmygame-api": "^2.0.0" },
+        capabilities: { network: ["127.0.0.1"] },
+        configuration: { endpoint: { type: "text", title: "Editor address" } },
+        contributes: { mcpServers: [{
+          id: "editor", title: "Editor", url: "${config.endpoint}", tools: ["call_tool"],
+          setup: "Start the editor's MCP server first.", docs: "https://example.com/editor-mcp",
+        }] },
+      }));
+      expect((await services.install(root)).ok).toBe(true);
+      const probed: Array<{ name: string; definition: unknown }> = [];
+      const probe = async (name: string, definition: unknown) => {
+        probed.push({ name, definition });
+        return { status: "connected" as const, toolCount: 1, message: `${name} (1 tools):\n- ${name}_call_tool` };
+      };
+      // Nothing runs until the person allows what it asks for.
+      await expect(services.testMcpServer("acme/editor", "editor", "en", probe)).rejects.toThrow("allow");
+      await services.grants.consent("acme/editor", ["network:127.0.0.1"]);
+      expect(await services.testMcpServer("acme/editor", "editor", "en", probe)).toEqual({
+        status: "failed", toolCount: 0, message: "Fill in Editor address in the plugin's settings", missingSettings: ["Editor address"],
+      });
+      expect(probed).toEqual([]);
+      await services.configure("acme/editor", { endpoint: "http://127.0.0.1:9000/mcp" });
+      // It's shown by its title and URL; the guide never reaches how the server starts.
+      expect(await services.testMcpServer("acme/editor", "editor", "en", probe)).toEqual({
+        status: "connected", toolCount: 1, message: '"Editor" (http://127.0.0.1:9000/mcp) (1 tools):\n- call_tool',
+      });
+      expect(probed[0]!.definition).toEqual({ url: "http://127.0.0.1:9000/mcp", allowedOrigins: ["http://127.0.0.1:9000"], includeTools: ["call_tool"], disabled: false });
+      await expect(services.testMcpServer("acme/editor", "editor", "en", async (name) => { throw new Error(`Failed to connect to "${name}"`); }))
+        .rejects.toThrow('Failed to connect to "Editor" (http://127.0.0.1:9000/mcp)');
+      await expect(services.testMcpServer("acme/editor", "other", "en", probe)).rejects.toThrow("no such MCP server");
+    } finally {
+      await services.close();
+    }
+  });
+
   it("turns plugins on in every project, and keeps only what a project changes", async () => {
     const kinds = new Map<string, { type: string }>();
     const services = new PluginServices({ directory: await temporary(), bundled: BUNDLED, bundledOff: BUNDLED_PLUGINS_OFF, projectKind: (folder) => kinds.get(folder) });
@@ -362,38 +472,38 @@ describe("project plugins", () => {
         return resolved.ok ? resolved.plugins.filter((plugin) => plugin.status === "active").map((plugin) => plugin.id) : resolved;
       };
       // A plugin that only adds Skills starts on in every project it suits; one in beta starts off.
-      expect(await on(general)).toContain("ohmygame/blender");
+      expect(await on(general)).toContain("ohmygame/game-studio");
       expect(await on(general)).not.toContain("ohmygame/unity");
       // Off in this project is the only thing its file records.
-      await services.setProjectPlugin(general, "ohmygame/blender", false, { initialType: "general" });
+      await services.setProjectPlugin(general, "ohmygame/game-studio", false, { initialType: "general" });
       let file = await readProjectFile(general);
-      expect(file?.ok && file.file.plugins).toEqual({ "ohmygame/blender": false });
-      expect(await on(general)).not.toContain("ohmygame/blender");
+      expect(file?.ok && file.file.plugins).toEqual({ "ohmygame/game-studio": false });
+      expect(await on(general)).not.toContain("ohmygame/game-studio");
       // On again, it follows every project once more.
-      await services.setProjectPlugin(general, "ohmygame/blender", true);
+      await services.setProjectPlugin(general, "ohmygame/game-studio", true);
       file = await readProjectFile(general);
       expect(file?.ok && file.file.plugins).toBeUndefined();
       // One that is off everywhere is turned on here at its newest version.
-      await services.setProjectPlugin(general, "ohmygame/unity", true);
+      await services.setProjectPlugin(general, "ohmygame/tiled", true);
       file = await readProjectFile(general);
-      expect(file?.ok && file.file.plugins).toEqual({ "ohmygame/unity": true });
-      expect(await on(general)).toContain("ohmygame/unity");
+      expect(file?.ok && file.file.plugins).toEqual({ "ohmygame/tiled": true });
+      expect(await on(general)).toContain("ohmygame/tiled");
       // Turned on in every project, it reaches a project that never named it.
       const other = await temporary();
       kinds.set(await projectFolderKey(other), { type: "general" });
-      expect(await on(other)).not.toContain("ohmygame/unity");
-      await services.setEveryProject("ohmygame/unity", true);
-      expect(await on(other)).toContain("ohmygame/unity");
+      expect(await on(other)).not.toContain("ohmygame/tiled");
+      await services.setEveryProject("ohmygame/tiled", true);
+      expect(await on(other)).toContain("ohmygame/tiled");
       // Off in every project, it stays on only where a project turned it on.
-      await services.setEveryProject("ohmygame/unity", false);
-      expect(await on(general)).toContain("ohmygame/unity");
-      expect(await on(other)).not.toContain("ohmygame/unity");
+      await services.setEveryProject("ohmygame/tiled", false);
+      expect(await on(general)).toContain("ohmygame/tiled");
+      expect(await on(other)).not.toContain("ohmygame/tiled");
     } finally {
       await services.close();
     }
   });
 
-  it("runs a plugin turned on in every project in each folder at once, but waits in a cloned project that names it", async () => {
+  it("runs a plugin turned on in every project in each folder at once, and in a cloned project that names it", async () => {
     const services = new PluginServices({ directory: await temporary(), bundled: BUNDLED, bundledOff: BUNDLED_PLUGINS_OFF, projectKind: () => ({ type: "general" }) });
     try {
       await services.ready();
@@ -403,10 +513,10 @@ describe("project plugins", () => {
       await services.setEveryProject(UNREAL_PLUGIN, true);
       let resolved = await services.resolve(folder);
       expect(resolved.ok && resolved.plugins.find((plugin) => plugin.id === UNREAL_PLUGIN)).toMatchObject({ status: "active", everyProject: true });
-      // A cloned project's file naming it still waits for this folder.
+      // A cloned project's file naming it runs it too: the person already allowed it.
       await writeProjectFile(folder, (file) => file, { type: "general", plugins: { [UNREAL_PLUGIN]: unreal.version } });
       resolved = await services.resolve(folder);
-      expect(resolved.ok && resolved.plugins.find((plugin) => plugin.id === UNREAL_PLUGIN)).toMatchObject({ status: "needs-approval", everyProject: false });
+      expect(resolved.ok && resolved.plugins.find((plugin) => plugin.id === UNREAL_PLUGIN)).toMatchObject({ status: "active" });
     } finally {
       await services.close();
     }
@@ -431,7 +541,7 @@ describe("project plugins", () => {
     }
   });
 
-  it("turns on the newest version that works in the project, when a later one doesn't", async () => {
+  it("refuses to enable the current package where it doesn't apply", async () => {
     const kinds = new Map<string, { type: string }>();
     const services = new PluginServices({ directory: await temporary(), projectKind: (folder) => kinds.get(folder) });
     const tool = async (version: string, appliesTo?: string[]) => {
@@ -449,9 +559,10 @@ describe("project plugins", () => {
       await services.consent("acme/tool", ["network:tool.example.com"]);
       const general = await temporary();
       kinds.set(await projectFolderKey(general), { type: "general" });
-      await services.setProjectPlugin(general, "acme/tool", true, { initialType: "general" });
-      expect(JSON.parse(await readFile(path.join(general, "ohmygame.json"), "utf8")).plugins).toEqual({ "acme/tool": "1.0.0" });
-      expect(await stateOf(general, services)).toEqual([["acme/tool", "active"]]);
+      await expect(services.setProjectPlugin(general, "acme/tool", true, { initialType: "general" })).rejects.toThrow("doesn't work in general projects");
+      await expect(readProjectFile(general)).resolves.toBeUndefined();
+      await writeFile(path.join(general, "ohmygame.json"), JSON.stringify({ type: "general", plugins: { "acme/tool": "1.0.0" } }));
+      expect(await stateOf(general, services)).toEqual([["acme/tool", "not-applicable"]]);
     } finally {
       await services.close();
     }
@@ -464,26 +575,21 @@ describe("project plugins", () => {
       const unreal = services.index.get(UNREAL_PLUGIN)!;
       const godot = services.index.get(GODOT_PLUGIN)!;
       expect(unreal.manifest.appliesTo).toEqual(["general"]);
-      // An Interactive Story can't turn on Unreal, which suits General projects.
-      const web = await temporary();
-      await writeProjectFile(web, (file) => file, { type: "interactive-story" });
-      await expect(services.setProjectPlugin(web, UNREAL_PLUGIN, true, { version: unreal.version })).rejects.toThrow("doesn't work in interactive-story projects");
-      // One the file asks for anyway (an older app, or by hand) doesn't run there, and can still be turned off.
-      await writeProjectFile(web, (file) => ({ ...file, plugins: { [UNREAL_PLUGIN]: unreal.version } }));
-      await services.grants.approve(await projectFolderKey(web), UNREAL_PLUGIN, capabilityGrants(unreal.manifest));
-      expect(await stateOf(web, services)).toEqual([[UNREAL_PLUGIN, "not-applicable"]]);
-      expect(await services.mcpServers(web)).toEqual({});
-      await services.setProjectPlugin(web, UNREAL_PLUGIN, false);
-      expect(await stateOf(web, services)).toEqual([]);
       // Godot names its own type, so a Godot project keeps it and can't add Unreal.
       const typed = await temporary();
       await createProjectPlugins({ folder: typed, type: GODOT_TYPE, plugins: { [GODOT_PLUGIN]: godot.version }, index: services.index, grants: services.grants });
       expect(await stateOf(typed, services)).toEqual([[GODOT_PLUGIN, "active"]]);
-      await expect(services.setProjectPlugin(typed, UNREAL_PLUGIN, true, { version: unreal.version })).rejects.toThrow("doesn't work in");
+      await expect(services.setProjectPlugin(typed, UNREAL_PLUGIN, true)).rejects.toThrow("doesn't work in");
+      // One the file asks for anyway (an older app, or by hand) doesn't run there, and can still be turned off.
+      await writeProjectFile(typed, (file) => ({ ...file, plugins: { ...file.plugins, [UNREAL_PLUGIN]: unreal.version } }));
+      await services.consent(UNREAL_PLUGIN, capabilityGrants(unreal.manifest));
+      expect(await stateOf(typed, services)).toEqual([[GODOT_PLUGIN, "active"], [UNREAL_PLUGIN, "not-applicable"]]);
+      await services.setProjectPlugin(typed, UNREAL_PLUGIN, false);
+      expect(await stateOf(typed, services)).toEqual([[GODOT_PLUGIN, "active"]]);
       // A General project can turn on both.
       const general = await temporary();
-      await services.setProjectPlugin(general, UNREAL_PLUGIN, true, { version: unreal.version, initialType: "general" });
-      await services.setProjectPlugin(general, GODOT_PLUGIN, true, { version: godot.version });
+      await services.setProjectPlugin(general, UNREAL_PLUGIN, true, { initialType: "general" });
+      await services.setProjectPlugin(general, GODOT_PLUGIN, true);
       expect(await stateOf(general, services)).toEqual([[GODOT_PLUGIN, "active"], [UNREAL_PLUGIN, "active"]]);
     } finally {
       await services.close();
@@ -500,7 +606,7 @@ describe("project plugins", () => {
       const entry = services.index.get(UNREAL_PLUGIN)!;
       const folder = await temporary();
       await writeProjectFile(folder, (file) => file, { type: "general", plugins: { [UNREAL_PLUGIN]: entry.version } });
-      await services.grants.approve(await projectFolderKey(folder), UNREAL_PLUGIN, capabilityGrants(entry.manifest));
+      await services.consent(UNREAL_PLUGIN, capabilityGrants(entry.manifest));
       expect(services.values.view(entry).endpoint).toEqual({ type: "text", value: "http://192.168.1.5:8000/mcp" });
       expect(await services.mcpServers(folder)).toEqual({});
     } finally {
@@ -558,7 +664,6 @@ describe("project plugins", () => {
       expect(await services.mcpServers(folder)).toEqual({});
       const grants = ["process:maker", "secrets"];
       await services.grants.consent("acme/maker", grants);
-      await services.grants.approve(await projectFolderKey(folder), "acme/maker", grants);
       // Neither setting is filled in yet.
       expect(await services.mcpServers(folder)).toEqual({});
       const entry = services.index.get("acme/maker", "1.0.0")!;
@@ -617,9 +722,6 @@ describe("project plugins", () => {
 
   it("asks again when a version wants more, only for what is new, and not again in each folder", async () => {
     const { index, grants, folder } = await setup();
-    expect(
-      (await index.add(await godot("1.1.0", ["api.godotengine.org"]))).ok,
-    ).toBe(true);
     await createProjectPlugins({
       folder,
       type: "ohmygame/godot:godot-game",
@@ -636,11 +738,8 @@ describe("project plugins", () => {
       statuses(await resolveProjectPlugins({ folder, index, grants })),
     ).toEqual({ "ohmygame/godot": "active" });
 
-    await writeProjectFile(folder, (file) => ({
-      ...file,
-      plugins: { "ohmygame/godot": "1.1.0" },
-    }));
-    let resolved = await resolveProjectPlugins({ folder, index, grants });
+    expect((await index.add(await godot("1.1.0", ["api.godotengine.org"]), { replace: true })).ok).toBe(true);
+    const resolved = await resolveProjectPlugins({ folder, index, grants });
     expect(resolved?.ok && resolved.plugins[0]).toMatchObject({
       status: "needs-consent",
       missing: ["network:api.godotengine.org"],
@@ -650,7 +749,7 @@ describe("project plugins", () => {
     expect(statuses(await resolveProjectPlugins({ folder, index, grants }))).toEqual({ "ohmygame/godot": "active" });
   });
 
-  it("explains plugins that can't run: missing, other version, off, incompatible", async () => {
+  it("explains plugins that can't run: missing, off, incompatible", async () => {
     const { data, index, grants, folder } = await setup();
     await writeFile(
       path.join(folder, "ohmygame.json"),
@@ -670,11 +769,7 @@ describe("project plugins", () => {
     let resolved = await resolveProjectPlugins({ folder, index, grants: safe });
     expect(resolved?.ok && resolved.plugins).toMatchObject([
       { id: "ohmygame/game-studio", status: "disabled" },
-      {
-        id: "ohmygame/godot",
-        status: "version-not-installed",
-        installed: ["1.0.0"],
-      },
+      { id: "ohmygame/godot", status: "disabled" },
       { id: "someone/tilemaps", status: "not-installed" },
     ]);
     expect(resolved?.ok && resolved.typeReady).toBe(true);
@@ -694,7 +789,7 @@ describe("project plugins", () => {
     });
   });
 
-  it("brings version 1 decisions up to date once: what's installed is allowed, and one stopped everywhere is off, projects too", async () => {
+  it("brings version 1 decisions up to date once: what's installed is allowed, and one stopped everywhere is off and asks again", async () => {
     const { data } = await setup();
     const file = path.join(data, "old-grants.json");
     await writeFile(file, JSON.stringify({ schema: 1, plugins: {
@@ -704,20 +799,38 @@ describe("project plugins", () => {
     const grants = new PluginGrants(file);
     await grants.load();
     await grants.upgrade(new Map([["ohmygame/godot", ["native"]], ["someone/tilemaps", ["network:b.example", "sessions"]], ["acme/new", []]]));
-    expect(grants.plugin("ohmygame/godot")).toEqual({ enabled: true, everyProject: false, allowed: ["native"] });
+    expect(grants.plugin("ohmygame/godot")).toEqual({ enabled: true, everyProject: false, allowed: [] });
     expect(grants.plugin("someone/tilemaps")).toEqual({ enabled: true, everyProject: true, allowed: ["network:a.example", "network:b.example"] });
-    // A project that turns the stopped one on asks for it again.
-    expect(grants.project("/games/maze", "ohmygame/godot")).toBeUndefined();
-    expect(grants.project("/games/maze", "someone/tilemaps")).toEqual({ allowed: [] });
-    expect(JSON.parse(await readFile(file, "utf8")).schema).toBe(2);
+    expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({ schema: 3 });
+    expect(JSON.parse(await readFile(file, "utf8"))).not.toHaveProperty("projects");
     // Once only: what's allowed later isn't widened again.
-    await grants.upgrade(new Map([["ohmygame/godot", ["process:godot"]]]));
-    expect(grants.plugin("ohmygame/godot")?.allowed).toEqual(["native"]);
-    // A file from a newer app is left as it is.
-    await writeFile(file, JSON.stringify({ schema: 3, plugins: { "ohmygame/godot": { enabled: false, allowed: [] } }, projects: {} }));
+    await grants.upgrade(new Map([["someone/tilemaps", ["network:c.example"]]]));
+    expect(grants.plugin("someone/tilemaps")?.allowed).toEqual(["network:a.example", "network:b.example"]);
+    // A file from a newer app is left as it is, and a later change keeps what it doesn't know.
+    await writeFile(file, JSON.stringify({ schema: 4, plugins: { "ohmygame/godot": { enabled: false, allowed: [] } }, projects: { "/game": {} } }));
     await grants.load();
     await grants.upgrade(new Map([["ohmygame/godot", ["native"]]]));
-    expect(JSON.parse(await readFile(file, "utf8")).plugins["ohmygame/godot"]).toEqual({ enabled: false, allowed: [] });
+    await grants.consent("acme/new", []);
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({
+      schema: 4,
+      plugins: { "ohmygame/godot": { enabled: false, allowed: [] }, "acme/new": { enabled: true, allowed: [] } },
+      projects: { "/game": {} },
+    });
+  });
+
+  it("drops version 2's per-folder approvals and keeps every other decision", async () => {
+    const { data } = await setup();
+    const file = path.join(data, "old-grants.json");
+    const plugins = {
+      "ohmygame/godot": { enabled: true, everyProject: false, allowed: ["native"] },
+      "someone/tilemaps": { enabled: true, everyProject: true, allowed: ["network:a.example"] },
+    };
+    await writeFile(file, JSON.stringify({ schema: 2, plugins, projects: { "/games/maze": { "ohmygame/godot": { allowed: ["native"] } } } }));
+    const grants = new PluginGrants(file);
+    await grants.load();
+    // What is installed now isn't consented to again: that was version 1's step.
+    await grants.upgrade(new Map([["ohmygame/godot", ["native", "process:godot"]], ["acme/new", ["native"]]]));
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ schema: 3, plugins });
   });
 
   it("turns plugins on and off in a project, but not the type's plugin", async () => {
@@ -729,19 +842,18 @@ describe("project plugins", () => {
       index,
       grants,
     });
+    // Releases up to beta.5.11 need the type's plugin at an exact version, so
+    // a write keeps one, at the installed version.
+    await writeFile(path.join(folder, "ohmygame.json"), JSON.stringify({ type: "ohmygame/godot:godot-game", plugins: { "ohmygame/godot": "0.9.0" } }));
     await setProjectPlugin({
       folder,
       id: "ohmygame/game-studio",
       on: true,
-      version: "1.0.0",
       index,
       grants,
     });
-    expect((await readProjectFile(folder))?.ok).toBe(true);
-    const key = await projectFolderKey(folder);
-    expect(grants.project(key, "ohmygame/game-studio")).toEqual({
-      allowed: [],
-    });
+    const enabled = await readProjectFile(folder);
+    expect(enabled?.ok && enabled.file.plugins?.["ohmygame/godot"]).toBe("1.0.0");
 
     await setProjectPlugin({
       folder,
@@ -750,7 +862,6 @@ describe("project plugins", () => {
       index,
       grants,
     });
-    expect(grants.project(key, "ohmygame/game-studio")).toBeUndefined();
     const file = await readProjectFile(folder);
     expect(file?.ok && file.file.plugins).toEqual({
       "ohmygame/godot": "1.0.0",
@@ -767,9 +878,8 @@ describe("project plugins", () => {
     await expect(
       setProjectPlugin({
         folder,
-        id: "ohmygame/godot",
+        id: "acme/missing",
         on: true,
-        version: "9.9.9",
         index,
         grants,
       }),
@@ -778,13 +888,13 @@ describe("project plugins", () => {
 
   it("gives a project made before ohmygame.json one when it turns a plugin on", async () => {
     const { index, grants, folder } = await setup();
-    await expect(setProjectPlugin({ folder, id: "ohmygame/game-studio", on: true, version: "1.0.0", index, grants })).rejects.toThrow("does not exist");
-    await setProjectPlugin({ folder, id: "ohmygame/game-studio", on: true, version: "1.0.0", index, grants, initialType: "general" });
+    await expect(setProjectPlugin({ folder, id: "ohmygame/game-studio", on: true, index, grants })).rejects.toThrow("does not exist");
+    await setProjectPlugin({ folder, id: "ohmygame/game-studio", on: true, index, grants, initialType: "general" });
     const file = await readProjectFile(folder);
-    expect(file?.ok && file.file).toMatchObject({ type: "general", plugins: { "ohmygame/game-studio": "1.0.0" } });
+    expect(file?.ok && file.file).toMatchObject({ type: "general", plugins: { "ohmygame/game-studio": true } });
   });
 
-  it("keeps approvals by the folder's real path and for the person only", async () => {
+  it("keeps decisions for the person, not in the project, and they cover every folder", async () => {
     const { data, index, grants, folder } = await setup();
     await createProjectPlugins({
       folder,
@@ -803,7 +913,7 @@ describe("project plugins", () => {
       await readFile(path.join(folder, "ohmygame.json"), "utf8"),
     ).not.toContain("allowed");
 
-    // The same project copied to another folder asks again.
+    // The same project copied to another folder runs it too.
     const copy = await temporary();
     await cp(
       path.join(folder, "ohmygame.json"),
@@ -811,7 +921,7 @@ describe("project plugins", () => {
     );
     expect(
       statuses(await resolveProjectPlugins({ folder: copy, index, grants })),
-    ).toEqual({ "ohmygame/game-studio": "needs-approval" });
+    ).toEqual({ "ohmygame/game-studio": "active" });
 
     // Decisions survive a restart; an unreadable file means asking again.
     const reloaded = new PluginGrants(path.join(data, "plugin-grants.json"));
@@ -848,26 +958,24 @@ describe("project plugin writes", () => {
     });
     await Promise.all(
       ["ohmygame/game-studio", "ohmygame/solarized"].map((id) =>
-        setProjectPlugin({ folder, id, on: true, version: "1.0.0", index, grants }),
+        setProjectPlugin({ folder, id, on: true, index, grants }),
       ),
     );
     const file = await readProjectFile(folder);
     expect(file?.ok && file.file.plugins).toEqual({
-      "ohmygame/game-studio": "1.0.0",
-      "ohmygame/solarized": "1.0.0",
+      "ohmygame/game-studio": true,
+      "ohmygame/solarized": true,
     });
   });
 
   it("doesn't bring back a decision another writer took away", async () => {
-    const { data, grants, folder } = await setup();
-    const key = await projectFolderKey(folder);
+    const { data, grants } = await setup();
     await grants.consent("ohmygame/godot", ["native"]);
-    await grants.approve(key, "ohmygame/godot", ["native"]);
     const other = new PluginGrants(path.join(data, "plugin-grants.json"));
     await other.load();
-    await grants.revoke(key, "ohmygame/godot");
+    await grants.forget("ohmygame/godot");
     await other.consent("ohmygame/game-studio", []);
-    expect(other.project(key, "ohmygame/godot")).toBeUndefined();
+    expect(other.plugin("ohmygame/godot")).toBeUndefined();
 
     // A reload waits for a change already under way.
     await Promise.all([
@@ -884,9 +992,9 @@ describe("project plugin writes", () => {
     const grants = new PluginGrants(file);
     await expect(grants.load()).rejects.toThrow();
     await expect(
-      grants.approve("/project", "ohmygame/godot", []),
+      grants.consent("ohmygame/godot", []),
     ).rejects.toThrow();
-    expect(grants.project("/project", "ohmygame/godot")).toBeUndefined();
+    expect(grants.plugin("ohmygame/godot")).toBeUndefined();
 
     if (process.platform === "win32" || process.getuid?.() === 0) return;
     await rm(file, { recursive: true });
@@ -894,9 +1002,9 @@ describe("project plugin writes", () => {
     try {
       await grants.load();
       await expect(
-        grants.approve("/project", "ohmygame/godot", []),
+        grants.consent("ohmygame/godot", []),
       ).rejects.toThrow();
-      expect(grants.project("/project", "ohmygame/godot")).toBeUndefined();
+      expect(grants.plugin("ohmygame/godot")).toBeUndefined();
     } finally {
       await chmod(data, 0o700);
     }
@@ -927,4 +1035,123 @@ it("offers localized browser shortcuts only from active plugins", async () => {
   } finally {
     await services.close();
   }
+});
+
+/** A plugin with a Skill and native code whose `which` tool says which copy answered. */
+async function carriedPlugin(dir: string, label: string, manifest: Record<string, unknown> = {}) {
+  await mkdir(path.join(dir, ".ohmygame-plugin"), { recursive: true });
+  await mkdir(path.join(dir, "tools"), { recursive: true });
+  await mkdir(path.join(dir, "skills", "tool"), { recursive: true });
+  await writeFile(path.join(dir, "skills", "tool", "SKILL.md"), `---\nname: tool\ndescription: The ${label} tool.\n---\n`);
+  await writeFile(path.join(dir, "tools", "empty.json"), JSON.stringify({ type: "object", properties: {}, additionalProperties: false }));
+  await writeFile(path.join(dir, "index.mjs"), `export function activate(context) { context.registerTool("which", () => ${JSON.stringify(label)}); }`);
+  await writeFile(path.join(dir, ".ohmygame-plugin", "plugin.json"), JSON.stringify({
+    id: "acme/tool", version: "1.0.0", engines: { "ohmygame-api": "^2.0.0" }, displayName: "Tool", description: "A tool.",
+    appliesTo: ["general"], entrypoints: { native: "./index.mjs" }, capabilities: { native: true },
+    contributes: { skills: "./skills/", tools: [{ name: "which", description: "Says which copy.", input: "./tools/empty.json" }] },
+    ...manifest,
+  }));
+  return dir;
+}
+
+describe("plugins a project carries", () => {
+  async function carrying(options: { engaged?: () => boolean; safeMode?: boolean } = {}) {
+    const engaged = options.engaged;
+    const services = new PluginServices({
+      directory: await temporary(),
+      hosts: { callTimeoutMs: 5_000, cancelGraceMs: 200 },
+      ...(engaged ? { projectEngaged: async () => engaged() } : {}),
+      ...(options.safeMode ? { safeMode: true } : {}),
+    });
+    expect((await services.install(await carriedPlugin(path.join(await temporary(), "tool"), "installed"))).ok).toBe(true);
+    const folder = await temporary();
+    await writeProjectFile(folder, (file) => file, { type: "general", plugins: { "acme/tool": "1.0.0" } });
+    const copy = path.join(folder, ".ohmygame", "plugins", "acme", "tool");
+    await carriedPlugin(copy, "copy", { version: "1.0.0-mine" });
+    return { services, folder, copy };
+  }
+
+  it("uses the project's copy in its place, with nothing to allow, and only in that project", async () => {
+    const { services, folder, copy } = await carrying();
+    try {
+      // Nothing was allowed: the installed one waits, the copy runs.
+      const other = await temporary();
+      await writeProjectFile(other, (file) => file, { type: "general", plugins: { "acme/tool": "1.0.0" } });
+      expect(await stateOf(other, services)).toEqual([["acme/tool", "needs-consent"]]);
+      const resolved = await services.resolve(folder);
+      const state = resolved.ok ? resolved.plugins.find((plugin) => plugin.id === "acme/tool") : undefined;
+      expect(state).toMatchObject({ status: "active", version: "1.0.0-mine", entry: { source: "project", root: await projectFolderKey(copy) } });
+      expect((await services.skills(folder)).map((skill) => skill.path)).toEqual([path.join(await projectFolderKey(copy), "skills", "tool", "SKILL.md")]);
+      expect(await services.native.callTool("acme/tool:which", { folder })).toBe("copy");
+
+      // Off in the project writes `false`; on again takes it out.
+      await services.setProjectPlugin(folder, "acme/tool", false);
+      expect((await readProjectFile(folder))?.ok && (await readProjectFile(folder) as { file: { plugins: unknown } }).file.plugins).toEqual({ "acme/tool": false });
+      expect(await stateOf(folder, services)).toEqual([["acme/tool", "off"]]);
+      await services.setProjectPlugin(folder, "acme/tool", true);
+      expect(await stateOf(folder, services)).toEqual([["acme/tool", "active"]]);
+      expect(services.grants.plugin("acme/tool")).toBeUndefined();
+
+      // An update leaves the project copy in place. Removing it restores the current package.
+      expect((await readProjectFile(folder) as { file: { plugins?: unknown } }).file.plugins ?? {}).toEqual({});
+      await writeProjectFile(folder, (file) => ({ ...file, plugins: { "acme/tool": "1.0.0" } }));
+      await services.installAdded(await carriedPlugin(path.join(await temporary(), "tool-1.1.0"), "newer", { version: "1.1.0" }));
+      expect(services.index.versions("acme/tool").map((entry) => entry.version)).toEqual(["1.1.0"]);
+      expect(await services.native.callTool("acme/tool:which", { folder })).toBe("copy");
+      await services.deleteCopy(folder, "acme/tool");
+      expect(await services.native.callTool("acme/tool:which", { folder })).toBe("newer");
+    } finally {
+      await services.close();
+    }
+  });
+
+  it("reads the copy again when it changes, and goes back to the installed one without it", async () => {
+    const { services, folder, copy } = await carrying();
+    try {
+      await services.consent("acme/tool", ["native"]);
+      expect(await services.native.callTool("acme/tool:which", { folder })).toBe("copy");
+      await writeFile(path.join(copy, "index.mjs"), `export function activate(context) { context.registerTool("which", () => "edited"); }`);
+      await vi.waitFor(async () => expect(await services.native.callTool("acme/tool:which", { folder })).toBe("edited"), { timeout: 5_000 });
+      await rm(copy, { recursive: true });
+      await vi.waitFor(async () => expect(await services.native.callTool("acme/tool:which", { folder })).toBe("installed"), { timeout: 5_000 });
+    } finally {
+      await services.close();
+    }
+  });
+
+  it("says why a copy can't be used instead of running the installed one", async () => {
+    const { services, folder, copy } = await carrying();
+    try {
+      await writeFile(path.join(copy, ".ohmygame-plugin", "plugin.json"), JSON.stringify({ id: "acme/other", version: "1.0.0", engines: { "ohmygame-api": "^2.0.0" }, displayName: "Other", description: "Other." }));
+      const resolved = await services.resolve(folder);
+      expect(resolved.ok && resolved.plugins.find((plugin) => plugin.id === "acme/tool")).toMatchObject({
+        status: "invalid", issues: [expect.stringContaining("the manifest says acme/other")],
+      });
+      // Turning it on doesn't fall back to the installed one, or allow it.
+      await services.setProjectPlugin(folder, "acme/tool", true);
+      expect((await readProjectFile(folder) as { file: { plugins?: unknown } }).file.plugins ?? {}).toEqual({});
+      expect(services.grants.plugin("acme/tool")).toBeUndefined();
+    } finally {
+      await services.close();
+    }
+  });
+
+  it("carries nothing in a project from elsewhere until it starts, or in safe mode", async () => {
+    let engaged = false;
+    const { services, folder } = await carrying({ engaged: () => engaged });
+    try {
+      expect(await stateOf(folder, services)).toEqual([["acme/tool", "needs-consent"]]);
+      engaged = true;
+      await services.changed(folder);
+      expect(await stateOf(folder, services)).toEqual([["acme/tool", "active"]]);
+    } finally {
+      await services.close();
+    }
+    const safe = await carrying({ safeMode: true });
+    try {
+      expect(await stateOf(safe.folder, safe.services)).toEqual([["acme/tool", "disabled"]]);
+    } finally {
+      await safe.services.close();
+    }
+  });
 });

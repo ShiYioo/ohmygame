@@ -3,11 +3,12 @@ import i18next from "i18next";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useAppNavigation } from "../src/renderer/app-navigation.js";
+import { historyState, useAppNavigation } from "../src/renderer/app-navigation.js";
 import {
   conversationHash,
   projectHash,
   projectsHash,
+  settingsHash,
 } from "../src/renderer/routes.js";
 
 let root: ReturnType<typeof createRoot>;
@@ -71,9 +72,9 @@ describe("project return navigation", () => {
     const previousLanguage = i18next.language;
     try {
       await i18next.changeLanguage("zh-CN");
-      await mount("#/library");
+      await mount("#/community/games");
       await navigate(projectHash("project"));
-      expect(container.textContent).toBe("返回素材库");
+      expect(container.textContent).toBe("返回社区");
     } finally {
       await i18next.changeLanguage(previousLanguage);
     }
@@ -81,7 +82,6 @@ describe("project return navigation", () => {
 
   it.each([
     ["#/", "Home"],
-    ["#/library", "Library"],
     ["#/community/games", "Community"],
     ["#/plugins", "Plugins"],
     ["#/plugins/plugin", "Plugins"],
@@ -123,23 +123,23 @@ describe("project return navigation", () => {
   });
 
   it("captures plain hash links and inherits the entry when opening another project from the canvas", async () => {
-    await mount("#/library");
+    await mount("#/community/games");
     await followHash(projectHash("canvas"));
     expect(navigation.route).toEqual({ page: "project", projectId: "canvas" });
     await navigate(conversationHash("canvas", "chat"), true);
     await followHash(projectHash("game"));
     expect(navigation.route).toEqual({ page: "project", projectId: "game" });
-    expect(navigation.projectReturnTo).toBe("#/library");
+    expect(navigation.projectReturnTo).toBe("#/community/games");
   });
 
   it("restores each project's own entry through browser back and forward", async () => {
-    await mount("#/library");
+    await mount("#/community/games");
     await navigate(projectHash("first"));
     await navigate("#/plugins");
     await navigate(projectHash("second"));
     await traverseHistory(-2);
     expect(navigation.route).toEqual({ page: "project", projectId: "first" });
-    expect(navigation.projectReturnTo).toBe("#/library");
+    expect(navigation.projectReturnTo).toBe("#/community/games");
     await traverseHistory(2);
     expect(navigation.route).toEqual({ page: "project", projectId: "second" });
     expect(navigation.projectReturnTo).toBe("#/plugins");
@@ -180,11 +180,53 @@ describe("project return navigation", () => {
     expect(navigation.projectReturnTo).toBe("#/plugins?tab=mine");
   });
 
+  it("opens Discover at a link's section once, though the browser reports the change twice", async () => {
+    await mount("#/settings/agents");
+    await act(async () => {
+      const changed = new Promise<void>((resolve) => window.addEventListener("hashchange", () => resolve(), { once: true }));
+      window.location.hash = "#/plugins?section=agent";
+      // Chromium fires popstate before hashchange; the first read trims the section from the address.
+      window.dispatchEvent(new PopStateEvent("popstate"));
+      await changed;
+    });
+    expect(window.location.hash).toBe("#/plugins");
+    expect(navigation.route).toEqual({ page: "plugins", section: "agent" });
+  });
+
+  it("keeps an installed plugin selected in its canonical address", async () => {
+    const hash = "#/plugins/acme%2Fmaker?tab=installed";
+    await mount(hash);
+    expect(window.location.hash).toBe(hash);
+    expect(navigation.route).toEqual({ page: "plugins", pluginId: "acme/maker", tab: "installed" });
+    // One opened from Mine keeps that tab too.
+    await navigate("#/plugins/personal%2Fnotes?tab=mine");
+    expect(window.location.hash).toBe("#/plugins/personal%2Fnotes?tab=mine");
+    await navigate(hash);
+    await navigate(projectHash("project"));
+    expect(navigation.projectReturnTo).toBe(hash);
+  });
+
   it("restores a saved Settings plugin return link at its new address", async () => {
     await mount(projectHash("project"), { projectReturnTo: "#/settings/plugins/plugin" });
     expect(navigation.projectReturnTo).toBe("#/plugins/plugin");
     expect(container.textContent).toBe("Back to Plugins");
     await act(async () => container.querySelector("button")!.click());
     expect(navigation.route).toEqual({ page: "plugins", pluginId: "plugin" });
+  });
+});
+
+describe("leaving Settings", () => {
+  it("goes back to the page it was opened from, keeping that page's own way back", async () => {
+    await mount("#/community/games");
+    await navigate(projectHash("project"));
+    await navigate(settingsHash("general"));
+    // Moving between sections keeps the way out.
+    await act(async () => navigation.navigate(settingsHash("appearance"), { replace: true, state: historyState() }));
+    await act(async () => navigation.leaveSettings());
+    expect(navigation.route).toEqual({ page: "project", projectId: "project" });
+    expect(navigation.projectReturnTo).toBe("#/community/games");    // Another project opened from Settings goes back where Settings would, not to Settings.
+    await navigate(settingsHash("general"));
+    await navigate(projectHash("other"));
+    expect(navigation.projectReturnTo).toBe("#/community/games");
   });
 });

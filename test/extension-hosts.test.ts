@@ -1,3 +1,4 @@
+import * as lifecycle from "../src/daemon/process-lifecycle.js";
 import { SettingsWrites } from "../src/daemon/settings-writes.js";
 import {
   cp,
@@ -26,6 +27,7 @@ import { applyImageChange, PluginHooks, type PluginNotice } from "../src/daemon/
 import { ProjectFileWatches, watchedPath } from "../src/daemon/project-file-watch.js";
 import { PluginServices } from "../src/daemon/plugin-services.js";
 import { PluginIndex, pluginAdds } from "../src/daemon/plugin-index.js";
+import { pluginSettingsView } from "../src/shared/plugin-settings.js";
 import {
   adoptTypedProject,
   availableProjectTypes,
@@ -50,10 +52,35 @@ import { isHostMessage, type ExtensionHostPlugin } from "../src/shared/extension
 
 // Plugins that behave, and plugins that hang, crash or fail to activate.
 const SOURCES: Record<string, string> = {
+  models: `
+    export function activate(context) {
+      context.registerCommand("hasModels", () => Boolean(context.models));
+      context.registerCommand("list", () => context.models.list());
+      context.registerCommand("ask", (input, call) => context.models.complete(input, { signal: call.signal }));
+      context.registerCommand("askLoose", (input) => context.models.complete(input));
+    }
+  `,
+  editor: `
+    export function activate(context) {
+      const sessions = [];
+      context.registerTool("launch", async ({ executable, args }) => {
+        const session = await context.nativeSessions.start({ executable, args });
+        sessions.push(session);
+        return sessions.length;
+      });
+      context.registerTool("stop", (number) => sessions[number - 1].stop());
+    }
+  `,
   browser: `
     export function activate(context) {
       context.registerCommand("open", ({ url }) => context.browser.open(url));
       context.registerCommand("hasBrowser", () => Boolean(context.browser));
+    }
+  `,
+  panels: `
+    export function activate(context) {
+      context.registerCommand("panel", ({ panel, state }) => context.panels.open(panel, state === undefined ? undefined : { state }));
+      context.registerCommand("hasPanels", () => Boolean(context.panels));
     }
   `,
   chatty: `
@@ -61,6 +88,9 @@ const SOURCES: Record<string, string> = {
       console.log("starting", { ready: true });
       context.registerTool("later", () => new Promise((resolve) => setTimeout(() => { console.warn("after a while"); resolve("ok"); }, 10)));
       context.registerTool("fail", () => { throw new Error("nope"); });
+      context.registerTool("offline", () => {
+        throw new TypeError("fetch failed", { cause: Object.assign(new Error("Connect Timeout Error (attempted address: example.com:443)"), { code: "UND_ERR_CONNECT_TIMEOUT" }) });
+      });
       context.registerTool("forge", () => {
         process.send({ type: "log", plugin: "test/elsewhere", level: "error", text: "not mine" });
         return "sent";
@@ -183,6 +213,17 @@ const SOURCES: Record<string, string> = {
         void context.game.open().catch(() => {});
         return "waiting";
       });
+      context.registerTool("players", async () => {
+        const host = await context.game.open({ viewport: { width: 320, height: 240 }, networkControl: true });
+        const guest = await context.game.open({ viewport: { width: 320, height: 240 }, path: "/?seat=2" });
+        await host.reload();
+        await host.setOnline(false);
+        const together = await context.game.actTogether([
+          { session: host, actions: [{ type: "wait", milliseconds: 10 }] },
+          { session: guest, actions: [{ type: "wait", milliseconds: 10 }] },
+        ]);
+        return together.length;
+      });
     }
   `,
   "early-player": `
@@ -195,7 +236,8 @@ const SOURCES: Record<string, string> = {
 };
 
 const TOOLS: Record<string, string[]> = {
-  chatty: ["later", "fail", "forge"],
+  editor: ["launch", "stop"],
+  chatty: ["later", "fail", "offline", "forge"],
   tools: [
     "echo",
     "pid",
@@ -215,7 +257,7 @@ const TOOLS: Record<string, string[]> = {
   slowstart: ["pid"],
   other: ["pid"],
   broken: ["anything"],
-  player: ["play", "giveUp", "refused", "late", "hang"],
+  player: ["play", "giveUp", "refused", "late", "hang", "players"],
   "early-player": ["early"],
 };
 
@@ -272,6 +314,40 @@ const failure = async (promise: Promise<unknown>) => {
   return error as ExtensionHostError;
 };
 
+describe("native model requests", () => {
+  it("asks the daemon only for a plugin that asks for models, and stops a request its call gave up on", async () => {
+    const extensionHosts = hosts();
+    const handle = vi.fn(async (caller: { plugin: string; project?: string }, request: { operation: string; request?: unknown }, signal: AbortSignal) => {
+      if (request.operation === "list") return [{ provider: "openai", id: "fast", name: "Fast", images: false, default: true }];
+      if ((request.request as { messages: Array<{ text: string }> }).messages[0]!.text === "wait")
+        return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      return { text: `for ${caller.plugin}`, model: { provider: "openai", id: "fast" }, usage: { input: 3, output: 2 }, stopReason: "stop" };
+    });
+    extensionHosts.serveModels({ handle });
+    const asking = { ...plugin("models"), commands: ["hasModels", "list", "ask", "askLoose"], models: true };
+    const invoke = (name: string, input: unknown, signal?: AbortSignal, installed = asking) =>
+      extensionHosts.invoke({ scope: "app", plugin: installed, command: name, input, signal });
+
+    expect(await invoke("hasModels", {}, undefined, { ...asking, id: "test/models-off", models: false })).toBe(false);
+    expect(await invoke("hasModels", {})).toBe(true);
+    expect(await invoke("list", {})).toEqual([{ provider: "openai", id: "fast", name: "Fast", images: false, default: true }]);
+    expect(await invoke("ask", { messages: [{ role: "user", text: "hi" }] })).toMatchObject({ text: "for test/models", usage: { input: 3, output: 2 } });
+    const cancel = new AbortController();
+    const cancelled = failure(invoke("ask", { messages: [{ role: "user", text: "wait" }] }, cancel.signal));
+    await vi.waitFor(() => expect(handle).toHaveBeenCalledTimes(3));
+    cancel.abort();
+    expect((await cancelled).code).toBe("cancelled");
+    await vi.waitFor(() => expect(handle.mock.calls[2]![2].aborted).toBe(true));
+    // Without a signal of its own, it stops with the call it was made in.
+    const loose = new AbortController();
+    const dropped = failure(invoke("askLoose", { messages: [{ role: "user", text: "wait" }] }, loose.signal));
+    await vi.waitFor(() => expect(handle).toHaveBeenCalledTimes(4));
+    loose.abort();
+    expect((await dropped).code).toBe("cancelled");
+    await vi.waitFor(() => expect(handle.mock.calls[3]![2].aborted).toBe(true));
+  });
+});
+
 describe("native Browser requests", () => {
   const url = "https://example.com/docs";
   const busy = "Another agent is using this project's browser; wait for it to finish";
@@ -306,6 +382,27 @@ describe("native Browser requests", () => {
     process.kill(status!.pid!, "SIGKILL");
     expect((await crashed).code).toBe("crashed");
     expect(handle.mock.calls[1]![3].aborted).toBe(true);
+  });
+
+  it("shows the plugin's own panels with a state, in a project's host and for a plugin with panels", async () => {
+    const extensionHosts = hosts();
+    const handle = vi.fn(async (_folder: string, _plugin: string, _request: unknown, _signal: AbortSignal) => {});
+    extensionHosts.serveBrowser(handle);
+    const project = path.join(root, "project-panels");
+    await mkdir(project, { recursive: true });
+    const installed = { ...plugin("panels"), commands: ["panel", "hasPanels"], panels: true };
+    const invoke = (name: string, scope: string, input: unknown = {}, folder: string | undefined = scope === "app" ? undefined : scope, asked = installed) =>
+      extensionHosts.invoke({ scope, project: folder, plugin: asked, command: name, input });
+
+    expect(await invoke("hasPanels", "app")).toBe(false);
+    expect(await invoke("hasPanels", project, {}, project, { ...installed, id: "test/no-panels", panels: false })).toBe(false);
+    expect(await invoke("hasPanels", project)).toBe(true);
+    await invoke("panel", project, { panel: "main", state: { effect: "impacts/ricochet" } });
+    await invoke("panel", project, { panel: "main" });
+    expect(handle.mock.calls.map((call) => [call[0], call[1], call[2]])).toEqual([
+      [project, "test/panels", { operation: "panel", panel: "main", state: { effect: "impacts/ricochet" } }],
+      [project, "test/panels", { operation: "panel", panel: "main" }],
+    ]);
   });
 
   it("rechecks project enablement when an already running command asks to open a page", async () => {
@@ -530,6 +627,50 @@ describe("extension hosts", () => {
     } finally { await services.close(); await rm(data, { recursive: true, force: true }); }
   });
 
+  it("runs a project plugin's settings status outside projects once it is allowed what it asks for", async () => {
+    const data = await mkdtemp(path.join(tmpdir(), "ohmygame-plugin-status-"));
+    const dir = path.join(data, "package");
+    await mkdir(path.join(dir, ".ohmygame-plugin"), { recursive: true });
+    await writeFile(path.join(dir, ".ohmygame-plugin/plugin.json"), JSON.stringify({
+      id: "acme/engine", version: "1.0.0", displayName: "Engine", description: "Status fixture",
+      engines: { "ohmygame-api": "^2.6.0" }, entrypoints: { native: "./index.mjs" },
+      capabilities: { native: true },
+      configuration: { path: { type: "path", title: "Path", default: "" } },
+      contributes: {
+        commands: [{ id: "settings-status", title: "Status", run: { native: "status", changesFiles: false } }],
+        settings: { groups: [{ rows: [{ field: "path" }, { widget: "status" }] }] },
+      },
+    }));
+    await writeFile(path.join(dir, "index.mjs"), `export function activate(context) {
+      if (context.project) throw new Error("Wrong scope");
+      context.registerCommand("status", (input) => ({ message: "Found " + (context.configuration.path || "nothing") + " (" + input.locale + ")", actions: [] }));
+    }`);
+    const services = new PluginServices({ directory: path.join(data, "store") });
+    try {
+      const installed = await services.install(dir);
+      if (!installed.ok) throw new Error(JSON.stringify(installed.issues));
+      const entry = services.index.get("acme/engine")!;
+      expect(pluginSettingsView(entry.manifest)).toMatchObject({ fields: ["path"], status: true, connection: false });
+      expect(services.onInEveryProject("acme/engine")).toBe(false);
+      // Nothing of it runs until the person allows what it asks for.
+      expect(await services.settingsPlugin("acme/engine")).toBeUndefined();
+      await expect(services.native.runSettingsCommand("acme/engine", "settings-status", "en")).rejects.toThrow("not allowed");
+      expect(services.hosts.active("app")).toEqual({});
+      await services.grants.consent("acme/engine", ["native"]);
+      expect(await services.native.runSettingsCommand("acme/engine", "settings-status", "zh-CN")).toEqual({ message: "Found nothing (zh-CN)", actions: [] });
+      // A refresh keeps its app activation, where work its actions started goes on.
+      expect(services.hosts.active("app")["acme/engine"]).toBeDefined();
+      await services.native.refresh();
+      expect(services.hosts.active("app")["acme/engine"]).toBeDefined();
+      await services.configure("acme/engine", { path: "/Applications/Engine.app" });
+      expect(await services.native.runSettingsCommand("acme/engine", "settings-status", "en")).toEqual({ message: "Found /Applications/Engine.app (en)", actions: [] });
+      expect(await services.settingsPlugins()).toEqual(new Set(["acme/engine"]));
+      // Rows a plugin can't answer leave its settings as they always were.
+      const { commands: _commands, ...unanswered } = entry.manifest.contributes!;
+      expect(pluginSettingsView({ ...entry.manifest, contributes: unanswered })).toBeUndefined();
+    } finally { await services.close(); await rm(data, { recursive: true, force: true }); }
+  });
+
   it("saves explicit connection credentials privately and rejects status writes and stale configuration", async () => {
     const data = await mkdtemp(path.join(tmpdir(), "ohmygame-plugin-connect-"));
     const dir = path.join(data, "package");
@@ -729,6 +870,8 @@ describe("extension hosts", () => {
     const call = (name: string, tool: string) => extensionHosts.invoke({ scope: "app", plugin: plugin(name), tool });
     expect(await call("chatty", "later")).toBe("ok");
     await failure(call("chatty", "fail"));
+    // A failed request says why, not only "fetch failed".
+    await expect(call("chatty", "offline")).rejects.toThrow("fetch failed (UND_ERR_CONNECT_TIMEOUT: Connect Timeout Error (attempted address: example.com:443))");
     // Another plugin's name can't be borrowed.
     expect(await call("chatty", "forge")).toBe("sent");
     await failure(call("tools", "crash"));
@@ -739,6 +882,7 @@ describe("extension hosts", () => {
       ["test/chatty", "info", "native", "starting { ready: true }"],
       ["test/chatty", "warn", "native", "after a while"],
       ["test/chatty", "error", "call", "Tool fail failed: nope"],
+      ["test/chatty", "error", "call", "Tool offline failed: fetch failed (UND_ERR_CONNECT_TIMEOUT: Connect Timeout Error (attempted address: example.com:443))"],
     ]);
     const tools = logged.filter(([id]) => id === "test/tools").map(([, , source, text]) => `${source}: ${text}`);
     expect(tools.filter((line) => line.startsWith("call: Tool crash failed"))).toHaveLength(2);
@@ -1070,6 +1214,7 @@ describe("extension hosts", () => {
         }
         if (request.operation === "open") return { sessionId: "s1", runtime: "web", capabilities: { operations: ["open", "capture", "close"] } };
         if (request.operation === "capture") return { sessionId: "s1", width: 320 };
+        if (request.operation === "actTogether") return request.players.map((player) => ({ sessionId: player.session }));
         return null;
       },
       release: (what) => { released.push(what); },
@@ -1092,6 +1237,17 @@ describe("extension hosts", () => {
     expect(await extensionHosts.invoke({ scope: project, project, plugin: player, tool: "giveUp" })).toBe("enough");
     await vi.waitFor(() => expect(cancelled).toBe(true));
     expect(await extensionHosts.invoke({ scope: project, project, plugin: player, tool: "refused" })).toBe("viewport too small");
+    // Reloading, the network and several players at once each go to the app as one request.
+    const before = requests.length;
+    expect(await extensionHosts.invoke({ scope: project, project, plugin: player, tool: "players" })).toBe(2);
+    const wait = [{ type: "wait", milliseconds: 10 }];
+    expect(requests.slice(before).map(({ request }) => request)).toEqual([
+      { operation: "open", viewport: { width: 320, height: 240 }, networkControl: true },
+      { operation: "open", viewport: { width: 320, height: 240 }, path: "/?seat=2" },
+      { operation: "reload", session: "s1" },
+      { operation: "network", session: "s1", online: false },
+      { operation: "actTogether", players: [{ session: "s1", actions: wait }, { session: "s1", actions: wait }] },
+    ]);
     // A plugin that doesn't ask for it has no context.game.
     const other = path.join(root, "other");
     expect(await extensionHosts.invoke({ scope: other, project: other, plugin: plugin("player"), tool: "play" })).toBe("no game");
@@ -1111,6 +1267,61 @@ describe("extension hosts", () => {
     expect(released).toContainEqual({ scope: project, generation, plugin: "test/player" });
     await extensionHosts.stop(project);
     expect(released).toContainEqual({ scope: project, generation });
+  });
+
+  it("keeps one native editor across idle and host replacement until its process exits", async () => {
+    const extensionHosts = hosts({ idleMs: 100 });
+    const project = await realpath(await mkdtemp(path.join(root, "editor-project-")));
+    const request = { scope: project, project, plugin: plugin("editor") };
+    const marker = path.join(project, "editor.pid");
+    const args = ["-e", "require('node:fs').writeFileSync('editor.pid', String(process.pid)); setInterval(() => {}, 1000)"];
+    const launch = () => extensionHosts.invoke({ ...request, tool: "launch", input: { executable: process.execPath, args } });
+    const launches = await Promise.allSettled([launch(), launch()]);
+    expect(launches.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(launches.find((result) => result.status === "rejected")?.reason.message).toMatch(/already running/);
+    await vi.waitFor(async () => expect(Number(await readFile(marker, "utf8"))).toBeGreaterThan(0));
+    const pid = Number(await readFile(marker, "utf8"));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(await extensionHosts.status()).toHaveLength(1);
+    // Keep the old editor alive while a new generation takes over the same scope.
+    const terminate = lifecycle.terminateProjectProcess;
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    const spy = vi.spyOn(lifecycle, "terminateProjectProcess").mockImplementation(async (child) => {
+      if (child.pid === pid) await gate;
+      await terminate(child);
+    });
+    const stopping = extensionHosts.stop(project);
+    try {
+      await expect(launch()).rejects.toThrow(/already running/);
+      await expect(extensionHosts.editors.guardRemoval(project)).rejects.toThrow(/close A native engine/);
+      expect(extensionHosts.editors.prepareShutdown()).toBe("A native engine");
+      expect(() => process.kill(pid, 0)).not.toThrow();
+    } finally {
+      finish();
+      await stopping;
+      spy.mockRestore();
+    }
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow());
+  });
+
+  it("releases failed and finished starts and keeps an old stop handle scoped to its launch", async () => {
+    const extensionHosts = hosts({ idleMs: 1000 });
+    const project = await realpath(await mkdtemp(path.join(root, "editor-restart-")));
+    const request = { scope: project, project, plugin: plugin("editor") };
+    const launch = (executable: string, args: string[]) =>
+      extensionHosts.invoke({ ...request, tool: "launch", input: { executable, args } });
+    await expect(launch(path.join(project, "missing"), [])).rejects.toThrow(/missing/i);
+    await launch(process.execPath, ["-e", ""]);
+    await vi.waitFor(() => launch(process.execPath, ["-e", "setInterval(() => {}, 1000)"]));
+    await extensionHosts.invoke({ ...request, tool: "stop", input: 1 });
+    await expect(launch(process.execPath, ["-e", ""])).rejects.toThrow(/already running/);
+    await extensionHosts.invoke({ ...request, tool: "stop", input: 2 });
+    const release = await extensionHosts.editors.guardRemoval(project);
+    await expect(launch(process.execPath, ["-e", ""])).rejects.toThrow(/project is closing/);
+    release();
+    await launch(process.execPath, ["-e", ""]);
+    await vi.waitFor(async () => expect(await extensionHosts.status()).toEqual([]), { timeout: 4000 });
   });
 
   it("stops an idle host", async () => {
@@ -1247,7 +1458,6 @@ async function nativeSetup() {
   const key = await projectFolderKey(folder);
   const allow = async (allowed: string[] = ["native"]) => {
     await grants.consent("acme/tiles", allowed);
-    await grants.approve(key, "acme/tiles", allowed);
   };
   return {
     data,
@@ -1327,7 +1537,7 @@ describe("native plugins", () => {
     }
   });
 
-  it("unloads a plugin the project stops allowing", async () => {
+  it("unloads a plugin the person stops allowing", async () => {
     const setup = await nativeSetup();
     try {
       await setup.install(await nativePackage("1.0.0"));
@@ -1339,7 +1549,7 @@ describe("native plugins", () => {
       expect(setup.extensionHosts.active(setup.key)).toHaveProperty(
         "acme/tiles",
       );
-      await setup.grants.revoke(setup.key, "acme/tiles");
+      await setup.grants.forget("acme/tiles");
       await setup.runtime.refresh();
       expect(setup.extensionHosts.active(setup.key)).toEqual({});
       expect(
@@ -1350,7 +1560,7 @@ describe("native plugins", () => {
             }),
           )
         ).message,
-      ).toContain("needs-approval");
+      ).toContain("needs-consent");
     } finally {
       await setup.cleanup();
     }
@@ -1370,7 +1580,7 @@ describe("native plugins", () => {
           "acme/tiles",
         ),
       );
-      await setup.grants.revoke(setup.key, "acme/tiles");
+      await setup.grants.forget("acme/tiles");
       await setup.runtime.refreshProject(setup.folder);
       expect((await call).code).toBe("unavailable");
       expect(setup.extensionHosts.active(setup.key)).toEqual({});
@@ -1379,17 +1589,16 @@ describe("native plugins", () => {
     }
   });
 
-  it("moves a running project to the version its file names", async () => {
+  it("moves a running project to the new installation", async () => {
     const setup = await nativeSetup();
     try {
       await setup.install(await nativePackage("1.0.0"));
-      await setup.install(await nativePackage("1.1.0", { answer: "newer" }));
       await setup.use("1.0.0");
       await setup.allow();
       const where = () =>
         setup.runtime.callTool("acme/tiles:where", { folder: setup.folder });
       expect(await where()).toMatchObject({ version: "1.0.0" });
-      await setup.use("1.1.0");
+      expect((await setup.index.add(await nativePackage("1.1.0", { answer: "newer" }), { replace: true })).ok).toBe(true);
       await setup.runtime.refreshProject(setup.folder);
       expect(setup.extensionHosts.active(setup.key)).toEqual({});
       expect(await where()).toEqual({
@@ -1443,7 +1652,6 @@ describe("plugin tools", () => {
       expect(await services.agentTools(folder)).toEqual([]);
       const key = await projectFolderKey(folder);
       await services.grants.consent("acme/tiles", ["native"]);
-      await services.grants.approve(key, "acme/tiles", ["native"]);
 
       const tools = await services.agentTools(folder);
       expect(tools.map((tool) => tool.name)).toEqual([
@@ -1530,7 +1738,7 @@ describe("plugin tools", () => {
       // watches the folder again.
       await services.closeProject(folder);
       changes.length = 0;
-      await services.setProjectPlugin(folder, "acme/tiles", true, { version: "1.1.0" });
+      await services.setProjectPlugin(folder, "acme/tiles", true);
       expect(changes).toEqual([folder]);
       await expect(
         count.execute("call-6", {}, undefined, undefined, undefined as never),
@@ -1546,7 +1754,7 @@ describe("plugin tools", () => {
         async () => {
           await writeFile(
             path.join(folder, "ohmygame.json"),
-            JSON.stringify({ type: "general", plugins: { "acme/tiles": "1.0.0" } }),
+            JSON.stringify({ type: "general", plugins: { "acme/tiles": false } }),
           );
           expect(changes).toContain(folder);
         },
@@ -1660,10 +1868,9 @@ describe("project types", () => {
       const types = await availableProjectTypes(services, "zh-CN");
       expect(types.map((type) => type.id)).toEqual([
         "general",
-        "interactive-story",
         "acme/board:board",
       ]);
-      const board = types[2]!;
+      const board = types[1]!;
       expect(board).toMatchObject({
         title: "桌游",
         preview: "web-build",
@@ -1738,46 +1945,47 @@ describe("project types", () => {
     }
   });
 
-  it("records the preview of the version a project's file pins", async () => {
+  it("updates existing projects' preview modes and reports a type the installed version drops", async () => {
     const data = await mkdtemp(path.join(tmpdir(), "ohmygame-types-app-"));
-    // Version 2 of the same type runs outside OhMyGame instead of building for the web.
     const v1 = await boardPackage("good");
-    const v2 = path.join(root, "packages/board-native");
-    await cp(v1, v2, { recursive: true });
-    const manifestPath = path.join(v2, ".ohmygame-plugin/plugin.json");
+    const update = path.join(root, "packages/board-native");
+    await cp(v1, update, { recursive: true });
+    const manifestPath = path.join(update, ".ohmygame-plugin/plugin.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
     manifest.version = "2.0.0";
     manifest.contributes.projectTypes[0].preview = "native";
     await writeFile(manifestPath, JSON.stringify(manifest));
-    const seeded = new PluginServices({ directory: path.join(data, "plugin-store") });
-    for (const dir of [v1, v2]) {
-      const installed = await seeded.install(dir);
-      if (!installed.ok) throw new Error(JSON.stringify(installed.issues));
-    }
-    await seeded.consent("acme/board", ["native"]);
-    await seeded.close();
 
-    const previewAt = (version: string) => (version === "2.0.0" ? "native" : "web-build");
+    async function install(source: string) {
+      const services = new PluginServices({ directory: path.join(data, "plugin-store") });
+      try { return await services.installManaged(source); } finally { await services.close(); }
+    }
+
+    const first = await install(v1);
     let app = createApp({ dataDirectory: data });
     try {
       const project = (await app.inject({ method: "POST", url: "/projects", payload: { projectType: "acme/board:board", name: "Board" } })).json();
       const file = path.join(project.workspacePath, "ohmygame.json");
-      const pinned = JSON.parse(await readFile(file, "utf8")).plugins["acme/board"];
-      expect(project.pluginType.preview).toBe(previewAt(pinned));
-      const other = pinned === "2.0.0" ? "1.0.0" : "2.0.0";
-      const switched = await app.inject({ method: "PUT", url: `/projects/${project.id}/plugins/acme/board`, payload: { on: true, version: other } });
-      expect(switched.statusCode).toBe(204);
-      const listed = () => app.inject({ method: "GET", url: "/projects" }).then((reply) => reply.json().find((item: { id: string }) => item.id === project.id));
-      expect((await listed()).pluginType.preview).toBe(previewAt(other));
-
-      // An edit made while the app was closed is picked up when it starts.
+      expect(project.pluginType.preview).toBe("web-build");
+      // The file names 1.0.0, which no longer selects a package after the update.
+      expect(JSON.parse(await readFile(file, "utf8")).plugins["acme/board"]).toBe("1.0.0");
       await app.close();
-      const edited = JSON.parse(await readFile(file, "utf8"));
-      edited.plugins["acme/board"] = pinned;
-      await writeFile(file, JSON.stringify(edited));
+      await install(update);
+      await expect(readFile(path.join(first.root, ".ohmygame-plugin/plugin.json"))).rejects.toMatchObject({ code: "ENOENT" });
+
+      const listed = () => app.inject({ method: "GET", url: `/projects/${project.id}` }).then((reply) => reply.json());
+      const plugins = () => app.inject({ method: "GET", url: `/projects/${project.id}/plugins` }).then((reply) => reply.json().plugins);
       app = createApp({ dataDirectory: data });
-      await app.ready();
-      expect((await listed()).pluginType.preview).toBe(previewAt(pinned));
+      expect((await listed()).pluginType.preview).toBe("native");
+      expect(await plugins()).toContainEqual(expect.objectContaining({ id: "acme/board", used: "2.0.0", status: "active" }));
+
+      await app.close();
+      manifest.version = "3.0.0";
+      manifest.contributes.projectTypes[0].id = "new-board";
+      await writeFile(manifestPath, JSON.stringify(manifest));
+      await install(update);
+      app = createApp({ dataDirectory: data });
+      expect(await plugins()).toContainEqual(expect.objectContaining({ id: "acme/board", providesType: true, used: "3.0.0", status: "not-applicable" }));
     } finally {
       await app.close();
       await rm(data, { recursive: true, force: true });
@@ -1855,7 +2063,7 @@ describe("project types", () => {
       );
       expect(
         JSON.parse(await readFile(path.join(folder, "ohmygame.json"), "utf8")),
-      ).toMatchObject({ type: "acme/board:board" });
+      ).toMatchObject({ type: "acme/board:board", plugins: { "acme/board": "1.0.0" } });
       expect(await buildWebPreview({ folder, services })).toMatchObject({
         entry: "index.html",
       });
@@ -1966,7 +2174,7 @@ describe("plugin settings and commands", () => {
       expect((await services.install(dir)).ok).toBe(true);
       await services.consent("acme/keys", ["native"]);
       await writeProjectFile(folder, (file) => file, { type: "general" });
-      await setProjectPlugin({ folder, id: "acme/keys", on: true, version: "1.0.0", index: services.index, grants: services.grants });
+      await setProjectPlugin({ folder, id: "acme/keys", on: true, index: services.index, grants: services.grants });
       const call = () => services.native.callTool("acme/keys:settings", { folder });
       expect(await call()).toEqual({ mode: "safe" });
 
@@ -2061,10 +2269,7 @@ async function hookSetup(packages: string[], options: { onLog?: NonNullable<Cons
   const plugins = Object.fromEntries(ids.map((id) => [id, "1.0.0"]));
   await writeProjectFile(folder, (file) => ({ ...file, plugins }), { type: "general", plugins });
   const key = await projectFolderKey(folder);
-  for (const id of ids) {
-    await grants.consent(id, ["native"]);
-    await grants.approve(key, id, ["native"]);
-  }
+  for (const id of ids) await grants.consent(id, ["native"]);
   const notices: PluginNotice[] = [];
   const errors: Array<{ plugin: string; event: string; message: string }> = [];
   const hooks = new PluginHooks({

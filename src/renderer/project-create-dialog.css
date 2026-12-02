@@ -56,9 +56,3 @@
   font-size: var(--text-sm);
   overflow-wrap: anywhere;
 }
-
-/* A plugin's own creation panel (TapTap Maker) brings its header. */
-.new-project-integration {
-  padding: var(--space-4);
-  overflow: auto;
-}

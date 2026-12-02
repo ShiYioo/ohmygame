@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer } from "../src/renderer/composer.js";
 import { composerDrafts } from "../src/renderer/composer-drafts.js";
-import { placeCaret, pressKey, promptChips, promptText, typePrompt } from "./prompt-field.js";
+import { pressKey, promptChips, promptText } from "./prompt-field.js";
 
 let root: ReturnType<typeof createRoot>;
 let container: HTMLDivElement;
@@ -31,7 +31,6 @@ async function render(
     running: false,
     stopping: false,
     pendingPrompts: [], scheduledMessages: [],
-    planMode: "normal",
     models: [],
     modelStatus: "ready",
     modelChanging: false,
@@ -41,7 +40,6 @@ async function render(
     onSubmit: vi.fn(async () => true),
     onCompact: vi.fn(async () => {}),
     onContextUsage: vi.fn(async () => undefined),
-    onCancelPlan: vi.fn(async () => true),
     onModelChange: vi.fn(),
     onReasoningChange: vi.fn(),
     onStop: vi.fn(),
@@ -127,14 +125,40 @@ describe("composer publish command", () => {
 });
 
 describe("composer status line", () => {
-  it("shows the latest response's speed and cache hits and how full the context is, without loading a session", async () => {
+  it("shows how full the context is beside the model, with the latest response's speed and cache hits in its details, without loading a session", async () => {
     const onContextUsage = vi.fn(async () => ({ tokens: 11220, contextWindow: 128000, percent: 8.77, lastResponse: { outputTokens: 420, tokensPerSecond: 81, cacheHitPercent: 86 } }));
     await render({ initialDraft: undefined, onContextUsage });
     expect(onContextUsage).toHaveBeenCalledWith(true);
-    const status = container.querySelector(".composer-status")!;
-    expect(status.textContent).toBe("81 tok/sCache hit 86%9%");
-    await act(async () => status.querySelector<HTMLButtonElement>(".composer-status-context")!.click());
-    expect(document.querySelector(".composer-status-popover")?.textContent).toContain("~11.2K / 128K");
+    const status = container.querySelector(".prompt-box-actions > .composer-status")!;
+    expect(status.getAttribute("aria-label")).toBe("Conversation status");
+    expect(status.textContent).toBe("");
+    const ring = status.querySelector<HTMLButtonElement>(".composer-status-context")!;
+    expect(ring.getAttribute("aria-label")).toBe("Context used 9%");
+    await act(async () => ring.click());
+    const details = document.querySelector(".composer-status-popover")?.textContent;
+    expect(details).toContain("~11.2K / 128K");
+    expect(details).toContain("The latest response wrote 420 tokens.");
+    expect(details).toContain("81 tok/s");
+    expect(details).toContain("Cache hit 86%");
+  });
+
+  it("keeps the speed and cache hits when the context size is unknown", async () => {
+    const onContextUsage = vi.fn(async () => ({ tokens: null, contextWindow: 0, percent: null, lastResponse: { outputTokens: 420, tokensPerSecond: 81, cacheHitPercent: 86 } }));
+    await render({ initialDraft: undefined, onContextUsage });
+    const ring = container.querySelector<HTMLButtonElement>(".composer-status-context")!;
+    expect(ring.getAttribute("aria-label")).toBe("Context and usage");
+    await act(async () => ring.click());
+    const details = document.querySelector(".composer-status-popover")?.textContent;
+    expect(details).toContain("81 tok/s");
+    expect(details).toContain("Cache hit 86%");
+    expect(container.querySelector(".composer-status-ring circle:last-child")?.getAttribute("stroke-dasharray")).toMatch(/^0 /);
+  });
+
+  it("fills the ring to the fullest quota when only a coding agent's quota is known", async () => {
+    const onContextUsage = vi.fn(async () => ({ tokens: null, contextWindow: 0, percent: null, limits: [{ id: "primary", usedPercent: 20 }, { id: "secondary", usedPercent: 50 }] }));
+    await render({ initialDraft: undefined, onContextUsage });
+    const [used, length] = container.querySelector(".composer-status-ring circle:last-child")!.getAttribute("stroke-dasharray")!.split(" ").map(Number);
+    expect(used / length).toBeCloseTo(0.5);
   });
 });
 
@@ -185,7 +209,8 @@ describe("composer later command", () => {
   });
 
   it("refuses in plan mode, where the message would lose the plan's limits", async () => {
-    const props = await render({ ...later("/later 2h Look"), planMode: "planning" });
+    composerDrafts.get({ projectId: "publish-test", conversationId: "chat" }).update({ prompt: "/later 2h Look", planning: true });
+    const props = await render({ initialDraft: undefined });
     await send();
     expect(props.onScheduleMessage).not.toHaveBeenCalled();
     expect(props.onSubmit).not.toHaveBeenCalled();
@@ -200,7 +225,8 @@ describe("composer later command", () => {
   });
 
   it("isn't offered where it can't run", async () => {
-    await render({ ...later("/later"), planMode: "planning" });
+    composerDrafts.get({ projectId: "publish-test", conversationId: "chat" }).update({ prompt: "/later", planning: true });
+    await render({ initialDraft: undefined });
     expect([...container.querySelectorAll('[role="option"]')].map((option) => option.textContent)).not.toContainEqual(expect.stringContaining("/later"));
   });
 
@@ -256,51 +282,6 @@ describe("composer mentions", () => {
     expect(promptChips(container)).toEqual(["Review", "Blender", "Game Design"]);
     await act(async () => container.querySelector<HTMLButtonElement>(".send-button")!.click());
     expect(props.onSubmit).toHaveBeenCalledWith("$review the @Blender scene with $game-design", [mention], [], "normal", [], [], []);
-  });
-
-  it("turns a plugin that is off in the project on before mentioning it, and leaves it out when declined or refused", async () => {
-    const tiles = { id: "acme/tiles", name: "tiles", displayName: "Tiles", description: "Tile maps", marketplaceId: "acme", marketplaceDisplayName: "Acme", off: true as const };
-    let answer!: (on: boolean) => void;
-    const onTurnOnPlugin = vi.fn(() => new Promise<boolean>((resolve) => { answer = resolve; }));
-    await render({ capabilities: { plugins: [blender, tiles], skills: [] }, canPublish: false, initialDraft: { prompt: "", mentions: [] }, onTurnOnPlugin });
-    const pick = async () => {
-      // Typed again, as the menu closed on the last pick.
-      await typePrompt("", container);
-      await typePrompt("@Til", container);
-      await placeCaret(4, container);
-      const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((item) => item.textContent?.includes("Tiles"))!;
-      await act(async () => option.click());
-    };
-    await pick();
-    expect(onTurnOnPlugin).toHaveBeenCalledWith(tiles);
-    // Nothing goes in until it is on.
-    expect(promptChips(container)).toEqual([]);
-    await act(async () => answer(false));
-    expect(promptChips(container)).toEqual([]);
-
-    onTurnOnPlugin.mockImplementationOnce(async () => { throw new Error("Plugins change after the agent finishes."); });
-    await pick();
-    expect(container.textContent).toContain("Plugins change after the agent finishes.");
-    expect(promptChips(container)).toEqual([]);
-
-    // Text typed while it turns on is kept, without the mention.
-    await pick();
-    await typePrompt("Something else", container);
-    await act(async () => answer(true));
-    expect(promptText(container)).toBe("Something else");
-    expect(promptChips(container)).toEqual([]);
-
-    await pick();
-    await act(async () => answer(true));
-    expect(promptChips(container)).toEqual(["Tiles"]);
-
-    // One on here goes in at once.
-    onTurnOnPlugin.mockClear();
-    await typePrompt("@Blen", container);
-    await placeCaret(5, container);
-    await act(async () => [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((item) => item.textContent?.includes("Blender"))!.click());
-    expect(onTurnOnPlugin).not.toHaveBeenCalled();
-    expect(promptChips(container)).toEqual(["Blender"]);
   });
 
   it("brings a Skill and plugin saved in slots before the text back into it", async () => {

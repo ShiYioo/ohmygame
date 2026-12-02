@@ -19,31 +19,32 @@ import { electronProxyConfig, prepareDesktopNetwork, proxyCredentials } from "./
 import { gameSignInIssuer } from "./game-sign-in.js";
 import { loadEnvironmentFiles } from "../daemon/environment.js";
 import { readUsageData, updateUsageData } from "./usage-data.cjs";
+import { GpuCrashCounter, isGpuCrash, readGpuFallback, setGpuFallback } from "./gpu-fallback.js";
 import { ignoreBrokenStdio } from "./stdio.js";
 import { RotatingLogFile } from "./log-file.js";
 import { createLogRedactor } from "../shared/log-redaction.js";
 import { desktopDiagnosticsArchive } from "./diagnostics-export.js";
+import { saveServiceDownload, serviceDownloadPath } from "./service-download.js";
 import { recordConsole, recordUncaughtErrors, rendererConsoleLines, runtimeStateLine, updateFailureLine } from "./console-log.js";
-import { createDesktopWindow, fitPlaytestContentSize, isValidPlaytestViewport, waitForRenderer } from "./window.js";
-import { applicationMenuTemplate, isApplicationMenuLabels } from "./application-menu.js";
+import { createDesktopWindow, isValidPlaytestViewport, waitForRenderer } from "./window.js";
+import { applicationMenuTemplate, isApplicationMenuLabels, windowContextMenuTemplate } from "./application-menu.js";
+import { openInBrowser } from "./open-in-browser.js";
 import { DesktopUpdatePreparationError, DesktopUpdater } from "./updater.js";
 import { DesktopUpdateCheckScheduler } from "./update-check-scheduler.js";
 import { ElectronPlaytestDriver } from "./playtest-driver.js";
 import { GameRecorder, type GameRecordingFile } from "./game-recorder.js";
 import { GAME_RECORDING_MAX_SECONDS, gameRecordingFileName, type GameRecordingSaved, type GameRecordingState } from "../shared/game-recording.js";
 import { WebGamePlayerWindows, type WebGamePlayerTarget } from "./web-game-player.js";
+import { CommunityGameWindows } from "./community-game-windows.js";
 import { BrowserViews } from "./browser-views.js";
 import { isBrowserMenuLabels, isBrowserUrl, type ProjectBrowser } from "../shared/browser.js";
 import { BackgroundRunning } from "./background-running.js";
 import { RendererCloseRequest } from "./renderer-close.js";
-import { AsyncTaskPool } from "./async-task-pool.js";
-import { AgentNotifications, waitingDotBitmap } from "./agent-notifications.js";
+import { AgentNotifications, trayBadgeBitmap, waitingDotBitmap } from "./agent-notifications.js";
 import { NotificationPermission } from "./notification-permission.js";
 import type { AgentNoticesResponse } from "../shared/agent-notices.js";
-import { parseAgentNotificationPreferences, parseAgentNotificationTarget, type AgentNotificationTarget } from "../shared/agent-notifications.js";
-import { isNodeGraph } from "../shared/playable-graph-validation.js";
-import type { NodeThumbnailResult, PlayableThumbnailSnapshot } from "../shared/playable-player-protocol.js";
-import { PROJECT_FILE_OPEN_MODES, type ProjectFileOpenMode } from "../shared/contracts.js";
+import { parseAgentNotificationPreferences, parseAgentNotificationTarget, parseAgentResultRead, type AgentNotificationTarget } from "../shared/agent-notifications.js";
+import { PROJECT_FILE_EDITORS, PROJECT_FILE_OPEN_MODES, type ProjectFileEditor, type ProjectFileOpenMode } from "../shared/contracts.js";
 import { isAccountRuntimeId } from "../shared/agent-runtimes.js";
 import type { PlaytestWatchState } from "../shared/playtest.js";
 import type { WebGamePlayerRequest, WebGamePreviewLayout } from "../shared/web-game-player.js";
@@ -69,6 +70,8 @@ if (process.platform === "win32") app.setAppUserModelId("ai.ohmygame.desktop");
 let mainWindow: BrowserWindow | undefined;
 let backgroundRunning: BackgroundRunning | undefined;
 let backgroundTray: Tray | undefined;
+/** The tray icon without a badge, restored once nothing waits or stays unread. */
+let trayIcon: Electron.NativeImage | undefined;
 let menuLabels: Record<string, string> = {};
 
 function refreshTrayMenu(): void {
@@ -83,12 +86,16 @@ async function createBackgroundTray(): Promise<Tray> {
   // The packaged executable carries the application's icon; no separate asset path is needed.
   const icon = await app.getFileIcon(process.execPath, { size: "small" });
   if (icon.isEmpty()) throw new Error("Could not load the background tray icon");
+  trayIcon = icon;
+  badgedTrayIcon = undefined;
   const tray = new Tray(icon);
   try {
     tray.setToolTip("OhMyGame");
     tray.on("click", () => { void showMainWindow(); });
     backgroundTray = tray;
     refreshTrayMenu();
+    // Notices may have arrived before the tray existed; carry their badge over.
+    if (process.platform === "win32") updateBadges();
     return tray;
   } catch (cause) {
     tray.destroy();
@@ -110,24 +117,8 @@ async function showMainWindow(): Promise<void> {
 }
 /** The account service published games sign in with, from the daemon's environment. */
 let gameSignIn: string | undefined;
-const playtestWindows = new Map<string, BrowserWindow | Promise<BrowserWindow>>();
-/** A Node that fails to start never reports back; its window gives up after this. */
-const NODE_THUMBNAIL_TIMEOUT_MS = 20_000;
-const CANCELLED_THUMBNAIL: NodeThumbnailResult = { captured: false, error: "The capture was cancelled." };
-const nodeThumbnailCaptures = new AsyncTaskPool(2);
-const nodeThumbnailBatches = new Map<string, { projectId: string; controller: AbortController; requests: number; snapshot?: PlayableThumbnailSnapshot }>();
-/** Hidden Node thumbnail windows by WebContents ID. */
-const nodeThumbnails = new Map<number, { window: BrowserWindow; finish: (result: NodeThumbnailResult) => void; snapshot?: PlayableThumbnailSnapshot }>();
-/** Thumbnail windows run Node code, so they may only capture and report. */
-const NODE_THUMBNAIL_CHANNELS = new Set(["ohmygame:capture-page", "ohmygame:finish-node-thumbnail", "ohmygame:node-thumbnail-snapshot"]);
-
 function handle(channel: string, listener: Parameters<typeof ipcMain.handle>[1]): void {
-  ipcMain.handle(channel, (event, ...args) => {
-    if (nodeThumbnails.has(event.sender.id) && !NODE_THUMBNAIL_CHANNELS.has(channel)) {
-      throw new Error("Invalid thumbnail request");
-    }
-    return listener(event, ...args);
-  });
+  ipcMain.handle(channel, listener);
 }
 const rendererPage = (page: string) => useBuiltRenderer
   ? pathToFileURL(path.join(moduleDirectory, "../renderer", page)).href
@@ -144,6 +135,10 @@ const gameRecorder = new GameRecorder({
 const agentPlaytests = new ElectronPlaytestDriver((state) => {
   mainWindow?.webContents.send("ohmygame:agent-playtest-state", state);
 }, undefined, gameRecorder);
+const communityGames = new CommunityGameWindows(
+  (gameId, open) => mainWindow?.webContents.send("ohmygame:community-game-window-changed", gameId, open),
+  () => gameSignIn,
+);
 const webGamePlayers = new WebGamePlayerWindows((state) => {
   mainWindow?.webContents.send("ohmygame:web-game-player-state", state);
 }, rendererPage("web-game-host.html"), (projectId) => {
@@ -173,6 +168,28 @@ let restartPending = false;
 let rendererClose: RendererCloseRequest | undefined;
 let shutdown: Promise<void> | undefined;
 let updater: DesktopUpdater | undefined;
+/** Set when the GPU process kept crashing; software rendering takes its place on the next launch. */
+const gpuFallbackFile = path.join(app.getPath("userData"), "gpu-fallback.json");
+const gpuCrashes = new GpuCrashCounter(gpuFallbackFile);
+if (gpuCrashes.startedWithFallback) app.disableHardwareAcceleration();
+let gpuRestartPending = false;
+app.on("child-process-gone", (_event, details) => {
+  if (!isGpuCrash(details) || gpuRestartPending) return;
+  mainLog.line(`GPU process gone: ${details.reason}${details.exitCode !== undefined ? ` (exit ${details.exitCode})` : ""}`);
+  try {
+    if (!gpuCrashes.recordGpuCrash()) return;
+  } catch (cause) {
+    // The fallback flag could not be saved; relaunching would only repeat the crashes.
+    mainLog.line(`Could not save the software-rendering fallback: ${cause instanceof Error ? cause.message : String(cause)}`);
+    return;
+  }
+  mainLog.line("The GPU process kept crashing; restarting with software rendering.");
+  gpuRestartPending = true;
+  // The crashes happen within seconds of launch, likely before the daemon is
+  // ready, so the relaunch is asked for here instead of the shutdown path.
+  app.relaunch();
+  app.quit();
+});
 let updateChecks: DesktopUpdateCheckScheduler | undefined;
 const oauth = new OAuthCallbackFlow(() => mainWindow?.webContents.send("ohmygame:auth-callback"));
 /** The conversation a clicked notification opens, kept until the main window takes it. */
@@ -208,8 +225,11 @@ const agentNotifications = new AgentNotifications({
   },
   showWaiting: (count, description) => {
     waiting = { count, description };
-    if (process.platform === "win32") showWaitingOverlay();
-    else app.setBadgeCount(count);
+    updateBadges();
+  },
+  showUnread: (count, description) => {
+    unread = { count, description };
+    updateBadges();
   },
   requestAttention: () => {
     if (process.platform === "darwin") app.dock?.bounce("informational");
@@ -230,15 +250,48 @@ const agentNotifications = new AgentNotifications({
   },
 });
 
-/** What waits for the user, kept so a new main window gets its taskbar overlay too. */
+/** What waits for the user and what finished unread, kept so badges stay in step on every surface. */
 let waiting = { count: 0, description: "" };
+let unread = { count: 0, description: "" };
 let waitingOverlay: Electron.NativeImage | undefined;
+let badgedTrayIcon: Electron.NativeImage | undefined;
+
+function badgeCount(): number {
+  return waiting.count + unread.count;
+}
+
+function badgeDescription(): string {
+  return [waiting, unread].filter((part) => part.count).map((part) => `${part.description} (${part.count})`).join(" · ");
+}
+
+/** Publishes the waiting and unread counts to whichever surfaces this platform has. */
+function updateBadges(): void {
+  if (process.platform !== "win32") {
+    app.setBadgeCount(badgeCount());
+    return;
+  }
+  // Windows taskbar buttons carry no count, and the overlay vanishes once the window hides to the tray.
+  showWaitingOverlay();
+  if (!backgroundTray || backgroundTray.isDestroyed() || !trayIcon) return;
+  if (!badgeCount()) {
+    backgroundTray.setImage(trayIcon);
+    backgroundTray.setToolTip("OhMyGame");
+    return;
+  }
+  if (!badgedTrayIcon) {
+    const size = trayIcon.getSize();
+    badgedTrayIcon = nativeImage.createFromBitmap(trayBadgeBitmap(trayIcon.toBitmap(), size), size);
+  }
+  backgroundTray.setImage(badgedTrayIcon);
+  backgroundTray.setToolTip(`OhMyGame (${badgeDescription()})`);
+}
 
 /** Windows has no count on taskbar buttons, so a dot on the main window's button marks that something waits. */
 function showWaitingOverlay(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   waitingOverlay ??= nativeImage.createFromBitmap(waitingDotBitmap(), { width: 16, height: 16 });
-  mainWindow.setOverlayIcon(waiting.count ? waitingOverlay : null, waiting.count ? waiting.description : "");
+  const count = badgeCount();
+  mainWindow.setOverlayIcon(count ? waitingOverlay : null, count ? badgeDescription() : "");
 }
 
 /** Removes the record that tells `ohmygame-mcp` the app is already running. */
@@ -248,6 +301,7 @@ async function stopServices(): Promise<void> {
   updateChecks?.stop();
   agentNotifications.stop();
   webGamePlayers.close();
+  communityGames.closeAll();
   agentBrowser.close();
   browserViews.dispose();
   agentPlaytests.close();
@@ -255,6 +309,29 @@ async function stopServices(): Promise<void> {
   await Promise.all([daemon?.stop(), oauth.cancel()]);
   await clearExternalMcpApp?.().catch(() => undefined);
   await Promise.all([daemonLog.close(), mainLog.close()]);
+}
+
+/** The editor owns its save dialog. Leave it running until the person closes it. */
+async function editorShutdownRefusal(): Promise<string | undefined> {
+  let editor: string | undefined;
+  try {
+    editor = await daemon?.prepareEditorShutdown();
+  } catch (cause) {
+    // A hung service must still be recoverable, including through Restart in Safe Mode.
+    const answer = await dialog.showMessageBox({
+      type: "warning",
+      message: menuLabels.editorCheckFailed ?? "The background service did not respond. Stopping it may discard unsaved editor changes.",
+      buttons: [menuLabels.cancel ?? "Cancel", menuLabels.stopService ?? "Stop service"],
+      defaultId: 0, cancelId: 0,
+    });
+    if (answer.response !== 0) return;
+    return cause instanceof Error ? cause.message : String(cause);
+  }
+  if (editor) {
+    const message = menuLabels.closeNativeEditor ?? "Save your changes in the editor and close it, then try again.";
+    await dialog.showMessageBox({ type: "info", message, detail: editor });
+    return message;
+  }
 }
 
 function prepareShutdown(forUpdate = false): Promise<void> {
@@ -266,6 +343,15 @@ function prepareShutdown(forUpdate = false): Promise<void> {
         if (forUpdate) throw new DesktopUpdatePreparationError("save", cause instanceof Error ? cause.message : String(cause));
         throw cause;
       }
+    }
+    try {
+      const refusal = await editorShutdownRefusal();
+      if (refusal !== undefined) throw new Error(refusal);
+    } catch (cause) {
+      // Saving succeeded, but the quit was declined. Restore editing in the window.
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("ohmygame:cancel-close", undefined);
+      if (forUpdate) throw new DesktopUpdatePreparationError("save", cause instanceof Error ? cause.message : String(cause));
+      throw cause;
     }
     quitting = true;
     try {
@@ -364,7 +450,6 @@ if (process.platform === "win32") {
   });
 }
 handle("ohmygame:set-application-menu-labels", (event, labels: unknown) => {
-  // Hidden thumbnail windows run Scene code, so only the main window may name the menus.
   if (!mainWindow || event.sender !== mainWindow.webContents || !isApplicationMenuLabels(labels)) {
     throw new Error("Invalid application menu labels");
   }
@@ -395,6 +480,13 @@ handle("ohmygame:browse-account-directory", async (event, runtime: unknown, prof
   if (typeof result.path !== "string" || !path.isAbsolute(result.path)) throw new Error("Invalid account directory");
   const error = await shell.openPath(result.path);
   if (error) throw new Error(error);
+});
+// The code editors that can open a project's files here: the ones that took
+// their link scheme, which is how they install on every platform.
+handle("ohmygame:installed-editors", (event) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error("Invalid editor source");
+  return (Object.keys(PROJECT_FILE_EDITORS) as ProjectFileEditor[])
+    .filter((editor) => app.getApplicationNameForProtocol(`${editor}://`) !== "");
 });
 handle("ohmygame:open-project-file", async (event, projectId: unknown, filePath: unknown, mode: unknown = "default") => {
   if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error("Invalid file open source");
@@ -434,7 +526,9 @@ handle("ohmygame:remove-project", async (event, projectId: unknown) => {
     headers: { authorization: `Bearer ${daemon.runtime.token}` },
   });
   if (!response.ok) {
-    const body = await response.json().catch(() => undefined) as { error?: unknown } | undefined;
+    const body = await response.json().catch(() => undefined) as { error?: unknown; editor?: string } | undefined;
+    if (response.status === 409 && body?.editor && menuLabels.closeNativeEditor)
+      throw new Error(`${body.editor} — ${menuLabels.closeNativeEditor}`);
     throw new Error(typeof body?.error === "string" ? body.error : "The project could not be removed");
   }
   const result = await response.json() as { movedTo?: unknown };
@@ -454,13 +548,7 @@ handle("ohmygame:update-usage-data", (event, enabled: unknown, initialize: unkno
       typeof enabled !== "boolean" || typeof initialize !== "boolean") {
     throw new Error("Invalid usage data request");
   }
-  const saved = updateUsageData(enabled, initialize);
-  for (const opening of playtestWindows.values()) {
-    void Promise.resolve(opening).then((window) => {
-      if (!window.isDestroyed()) window.webContents.send("ohmygame:usage-data-changed", readUsageData());
-    }).catch(() => {});
-  }
-  return saved;
+  return updateUsageData(enabled, initialize);
 });
 handle("ohmygame:open-logs-directory", async (event) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error("Invalid logs folder source");
@@ -471,6 +559,23 @@ handle("ohmygame:open-logs-directory", async (event) => {
 handle("ohmygame:export-diagnostics", async (event) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error("Invalid diagnostics source");
   return desktopDiagnosticsArchive({ logDirectory, logs: [mainLog, daemonLog], service: () => daemon?.state(), redact: redactLog });
+});
+// A project file or web build goes from the service straight to disk; the window never holds it.
+handle("ohmygame:save-service-download", async (event, route: unknown, version: unknown, fileName: unknown) => {
+  const window = mainWindow;
+  const servicePath = serviceDownloadPath(route);
+  if (!window || event.sender !== window.webContents || !servicePath || typeof fileName !== "string" ||
+      (version !== undefined && typeof version !== "string")) throw new Error("Invalid download request");
+  return saveServiceDownload({
+    runtime: daemon?.state().runtime,
+    path: servicePath,
+    version,
+    fileName,
+    chooseFile: async (name) => {
+      const result = await dialog.showSaveDialog(window, { defaultPath: path.join(app.getPath("downloads"), name) });
+      return result.canceled ? undefined : result.filePath;
+    },
+  });
 });
 handle("ohmygame:select-plugin-directory", async (event) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error("Invalid directory selection source");
@@ -487,44 +592,10 @@ handle("ohmygame:select-project-directory", async (event) => {
   return result.canceled ? undefined : result.filePaths[0];
 });
 handle("ohmygame:capture-page", async (event, rectangle: unknown) => {
-  const window = mainWindow && event.sender === mainWindow.webContents
-    ? mainWindow
-    : nodeThumbnails.get(event.sender.id)?.window;
+  const window = mainWindow && event.sender === mainWindow.webContents ? mainWindow : undefined;
   if (!window) throw new Error("Invalid capture source");
   const bounds = captureBounds(rectangle, window.getContentBounds());
   return window.webContents.capturePage(bounds).then((image) => image.toPNG());
-});
-handle("ohmygame:prepare-node-thumbnails", (event, projectId: unknown, batchId: unknown, value: unknown) => {
-  if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error("Invalid thumbnail source");
-  const snapshot = value as PlayableThumbnailSnapshot | undefined;
-  if (!validRouteId(projectId) || !validRouteId(batchId) || nodeThumbnailBatches.has(batchId)
-    || !snapshot || typeof snapshot.version !== "string" || (snapshot.web !== undefined && snapshot.web !== true)
-    || snapshot.definition?.version !== 1 || typeof snapshot.definition.graphSignature !== "string"
-    || !isNodeGraph(snapshot.definition.graph) || !isSceneHashes(snapshot.definition.hashes)) {
-    throw new Error("Invalid thumbnail snapshot");
-  }
-  nodeThumbnailBatches.set(batchId, { projectId, snapshot, controller: new AbortController(), requests: 0 });
-});
-handle("ohmygame:node-thumbnail-snapshot", (event) => {
-  const thumbnail = nodeThumbnails.get(event.sender.id);
-  if (!thumbnail) throw new Error("Invalid thumbnail source");
-  return thumbnail.snapshot;
-});
-handle("ohmygame:capture-node-thumbnail", (event, projectId: unknown, nodeId: unknown, viewport: unknown, batchId: unknown) => {
-  if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error("Invalid thumbnail source");
-  if (!validRouteId(projectId) || !validRouteId(nodeId) || !isValidPlaytestViewport(viewport) || !validRouteId(batchId)) throw new Error("Invalid thumbnail target");
-  return scheduleNodeThumbnail(projectId, nodeId, viewport, batchId);
-});
-handle("ohmygame:cancel-node-thumbnails", (event, batchId: unknown) => {
-  if (!mainWindow || event.sender !== mainWindow.webContents || !validRouteId(batchId)) throw new Error("Invalid thumbnail cancellation");
-  const batch = nodeThumbnailBatches.get(batchId);
-  batch?.controller.abort();
-  if (batch && !batch.requests) nodeThumbnailBatches.delete(batchId);
-});
-handle("ohmygame:finish-node-thumbnail", (event, captured: unknown, error: unknown) => {
-  nodeThumbnails.get(event.sender.id)?.finish(captured === true
-    ? { captured: true }
-    : { captured: false, error: typeof error === "string" && error ? error.slice(0, 500) : "The capture failed." });
 });
 handle("ohmygame:agent-playtest-state", (event): PlaytestWatchState => {
   if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error("Invalid Agent playtest source");
@@ -645,8 +716,9 @@ handle("ohmygame:runtime-state", (event) => {
   if (!BrowserWindow.fromWebContents(event.sender) || !daemon) throw new Error("Invalid background service source");
   return daemon.state();
 });
-handle("ohmygame:restart-runtime", (event, options: unknown) => {
+handle("ohmygame:restart-runtime", async (event, options: unknown) => {
   if (!mainWindow || event.sender !== mainWindow.webContents || !daemon || quitting) throw new Error("Invalid background service source");
+  if ((await editorShutdownRefusal()) !== undefined) return daemon.state();
   return daemon.restart({ safeMode: (options as { safeMode?: unknown } | undefined)?.safeMode === true });
 });
 
@@ -659,7 +731,7 @@ async function startGameRecording(projectId: string): Promise<void> {
     const { contents, title } = await webGamePlayers.recordingTarget(projectId);
     // The filter is off before the first frame is captured.
     await webGamePlayers.setRecording(projectId, true);
-    ({ outcome } = await gameRecorder.start(projectId, contents, { title, maxSeconds: GAME_RECORDING_MAX_SECONDS }));
+    ({ outcome } = await gameRecorder.start(projectId, contents, { title, maxSeconds: GAME_RECORDING_MAX_SECONDS, projectId }));
   } catch (cause) {
     void webGamePlayers.setRecording(projectId, false);
     if (gameRecordings.has(projectId)) publishGameRecording({ projectId, status: "idle" });
@@ -682,21 +754,20 @@ function publishGameRecording(state: GameRecordingState): void {
   mainWindow?.webContents.send("ohmygame:game-recording-state", state);
 }
 
-/** Recordings go to the Library, where the trimmer can cut them down. */
-async function saveGameRecording(file: GameRecordingFile): Promise<GameRecordingSaved> {
+/** A recording goes to the media of the project it was recorded in, where the trimmer can cut it down. */
+async function saveGameRecording(file: GameRecordingFile, projectId: string): Promise<GameRecordingSaved> {
   if (!daemon) throw new Error("The game service is unavailable.");
   const name = gameRecordingFileName(file.title, new Date(), file.extension);
-  const query = new URLSearchParams({ name, mediaType: file.mediaType, duration: file.duration.toFixed(3), saved: "true" });
-  const response = await fetch(`${daemon.runtime.url}/library/assets/upload?${query}`, {
+  const query = new URLSearchParams({ name, mediaType: file.mediaType });
+  const response = await fetch(`${daemon.runtime.url}/projects/${encodeURIComponent(projectId)}/media?${query}`, {
     method: "POST",
     headers: { authorization: `Bearer ${daemon.runtime.token}`, "content-type": "application/octet-stream" },
     body: Readable.toWeb(createReadStream(file.path)) as ReadableStream,
     duplex: "half",
   } as RequestInit);
-  const asset = await response.json().catch(() => undefined) as { id?: string; error?: string; message?: string } | undefined;
-  if (!response.ok || !asset?.id) throw new Error(asset?.message ?? asset?.error ?? "The recording could not be saved to the Library.");
-  mainWindow?.webContents.send("ohmygame:game-recording-saved");
-  return { assetId: asset.id, name, duration: file.duration, bytes: file.bytes };
+  const saved = await response.json().catch(() => undefined) as { path?: string; error?: string; message?: string } | undefined;
+  if (!response.ok || !saved?.path) throw new Error(saved?.message ?? saved?.error ?? "The recording could not be saved to the project.");
+  return { path: saved.path, name: saved.path.split("/").at(-1) ?? name, duration: file.duration, bytes: file.bytes };
 }
 
 function requirePlayerSource(sender: Electron.WebContents, projectId: unknown): asserts projectId is string {
@@ -740,68 +811,19 @@ async function resolvePlayerTarget(projectId: string): Promise<WebGamePlayerTarg
   return { url: result.url, title: result.title };
 }
 
-handle("ohmygame:open-playtest", async (event, projectId: unknown, viewport: unknown) => {
-  if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error("Invalid playtest source");
-  if (!validRouteId(projectId) || !isValidPlaytestViewport(viewport) || !daemon) throw new Error("Invalid playtest target");
-  const size = fitPlaytestContentSize(viewport);
-  const aspectRatio = viewport.width / viewport.height;
-  const current = playtestWindows.get(projectId);
-  if (current) {
-    const existing = await current;
-    if (!existing.isDestroyed()) {
-      existing.setAspectRatio(aspectRatio);
-      existing.setContentSize(size.width, size.height);
-      existing.focus();
-      return;
-    }
-    playtestWindows.delete(projectId);
-  }
-  const opening = createDesktopWindow({
-    runtime: daemon.runtime,
-    preloadPath: path.join(moduleDirectory, "preload.cjs"),
-    rendererUrl: useBuiltRenderer ? undefined : developmentRendererUrl,
-    rendererFile: useBuiltRenderer ? path.join(moduleDirectory, "../renderer/index.html") : undefined,
-    rendererHash: `#/playtest/${encodeURIComponent(projectId)}`,
-    nativeTitleBar: true,
-    contentSize: size,
-    aspectRatio,
-    minWidth: Math.max(1, Math.round(size.width / 2)),
-    minHeight: Math.max(1, Math.round(size.height / 2)),
-  });
-  playtestWindows.set(projectId, opening);
-  try {
-    const playtest = await opening;
-    if (!mainWindow) {
-      playtest.close();
-      return;
-    }
-    playtestWindows.set(projectId, playtest);
-    playtest.once("closed", () => {
-      if (playtestWindows.get(projectId) === playtest) playtestWindows.delete(projectId);
-    });
-  } catch (error) {
-    if (playtestWindows.get(projectId) === opening) playtestWindows.delete(projectId);
-    throw error;
-  }
+// A community game in a window of its own; the renderer names the game and its
+// published address, which the window may show and nothing else.
+handle("ohmygame:community-game-window", async (event, action: unknown, gameId: unknown, playUrl: unknown, title: unknown) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame)
+    throw new Error("Invalid game window source");
+  if (!validRouteId(gameId)) throw new Error("Invalid game");
+  if (action === "open") await communityGames.open(gameId, playUrl, title, mainWindow);
+  else if (action === "isOpen") return communityGames.isOpen(gameId);
+  else if (action === "close") communityGames.close(gameId);
+  else throw new Error("Invalid game window action");
+  return true;
 });
-handle("ohmygame:open-playable-node", async (event, projectId: unknown, nodeId: unknown) => {
-  if (!validRouteId(projectId) || !validRouteId(nodeId)) throw new Error("Invalid Node target");
-  const playtest = await playtestWindows.get(projectId);
-  if (!playtest || playtest.isDestroyed() || event.sender !== playtest.webContents) throw new Error("Invalid Node source");
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.webContents.send("ohmygame:open-playable-node", projectId, nodeId);
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.focus();
-});
-handle("ohmygame:show-playtest-editor", async (event, projectId: unknown) => {
-  if (!validRouteId(projectId)) throw new Error("Invalid Playtest editor target");
-  const playtest = await playtestWindows.get(projectId);
-  if (!playtest || playtest.isDestroyed() || event.sender !== playtest.webContents) throw new Error("Invalid Playtest editor source");
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.webContents.send("ohmygame:show-playtest-editor", projectId);
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.focus();
-});
+
 handle("ohmygame:notification-preferences", (event, value: unknown) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error("Invalid notification source");
   const preferences = parseAgentNotificationPreferences(value);
@@ -813,6 +835,14 @@ handle("ohmygame:notification-view", (event, value: unknown) => {
   const view = parseAgentNotificationTarget(value);
   if (view === undefined) throw new Error("Invalid conversation");
   agentNotifications.setView(view);
+});
+handle("ohmygame:notification-result-read", (event, value: unknown) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
+    throw new Error("Invalid notification source");
+  }
+  const result = parseAgentResultRead(value);
+  if (!result) throw new Error("Invalid result cursor");
+  agentNotifications.markResultRead(result);
 });
 handle("ohmygame:take-notification-target", (event) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error("Invalid notification source");
@@ -884,6 +914,15 @@ handle("ohmygame:background-running", async (event, enabled?: unknown) => {
   return value;
 });
 
+// Settings → General: the GPU falls back to software rendering after repeated crashes.
+handle("ohmygame:gpu-fallback", (event, disabled: unknown) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error("Invalid GPU fallback source");
+  if (disabled === undefined) return { disabled: readGpuFallback(gpuFallbackFile) };
+  if (typeof disabled !== "boolean") throw new Error("Invalid GPU fallback setting");
+  setGpuFallback(gpuFallbackFile, disabled);
+  return { disabled: readGpuFallback(gpuFallbackFile) };
+});
+
 // Keep each platform's default when the opt-in is off. Explicit Quit always shuts down.
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin" && !backgroundRunning?.enabled) app.quit();
@@ -926,11 +965,25 @@ try {
   gameSignIn = gameSignInIssuer(network.environment);
   // Main uses the same local bypasses; preserve the original environment for daemon policy resolution.
   setGlobalDispatcher(createNetworkDispatcher(network.active));
-  const proxyConfig = electronProxyConfig(network.active);
-  const startupSessions = [session.defaultSession, session.fromPartition("electron-updater", { cache: false })];
+  let activeNetwork = network.active;
+  let proxyConfig = electronProxyConfig(activeNetwork);
+  const updaterSession = session.fromPartition("electron-updater", { cache: false });
+  const startupSessions = [session.defaultSession, updaterSession];
+  const refreshUpdaterProxy = async (): Promise<void> => {
+    await systemProxySession.forceReloadProxyConfig();
+    const refreshed = await prepareDesktopNetwork({
+      dataDirectory,
+      environment: app.isPackaged ? await packagedEnvironment() : { ...process.env },
+      resolveProxy: (url) => systemProxySession.resolveProxy(url),
+    });
+    const refreshedProxyConfig = electronProxyConfig(refreshed.active);
+    await updaterSession.setProxy(refreshedProxyConfig);
+    activeNetwork = refreshed.active;
+    proxyConfig = refreshedProxyConfig;
+  };
   app.on("login", (event, _contents, _request, authInfo, callback) => {
     if (!authInfo.isProxy) return;
-    const credentials = proxyCredentials(network.active, authInfo.host, authInfo.port);
+    const credentials = proxyCredentials(activeNetwork, authInfo.host, authInfo.port);
     if (!credentials) return;
     event.preventDefault();
     callback(credentials.username, credentials.password);
@@ -964,7 +1017,7 @@ try {
       : path.join(repositoryRoot, ".runtime", "preinstalled-plugins"),
     examplesDirectory: app.isPackaged
       ? path.join(process.resourcesPath, "examples")
-      : path.join(repositoryRoot, ".runtime", "examples"),
+      : path.join(repositoryRoot, "resources", "examples"),
     ...(externalMcpLauncher ? { externalMcpLauncher } : {}),
     externalSkillDirectory: app.isPackaged
       ? path.join(process.resourcesPath, "integrations", "skills", "ohmygame-studio")
@@ -1000,7 +1053,7 @@ try {
   });
   await daemon.start();
   agentNotifications.start();
-  updater = new DesktopUpdater(app.getVersion(), () => prepareShutdown(true));
+  updater = new DesktopUpdater(app.getVersion(), () => prepareShutdown(true), refreshUpdaterProxy);
 
   if (!useBuiltRenderer) await waitForRenderer(developmentRendererUrl);
   updater.subscribe((state) => mainWindow?.webContents.send("ohmygame:update-state", state));
@@ -1046,6 +1099,14 @@ async function openMainWindow(): Promise<void> {
         if (mainFrame && !inPlace) browserViews.dispose();
       });
       window.webContents.on("render-process-gone", () => browserViews.dispose());
+      // Electron shows no menu of its own, so text could not be copied or a link's address taken.
+      window.webContents.on("context-menu", (_event, params) => {
+        const items = windowContextMenuTemplate(params, menuLabels, {
+          openLink: (url) => void openInBrowser(url),
+          copy: (text) => clipboard.writeText(text),
+        });
+        if (items.length) Menu.buildFromTemplate(items).popup({ window });
+      });
       window.on("show", () => {
         webGamePlayers.synchronize();
         browserViews.synchronize();
@@ -1096,13 +1157,8 @@ async function openMainWindow(): Promise<void> {
           setKeepAwake(false);
         }
         webGamePlayers.close();
+        communityGames.closeAll();
         browserViews.dispose();
-        for (const playtest of playtestWindows.values()) {
-          void Promise.resolve(playtest).then((window) => window.close(), () => {});
-        }
-        playtestWindows.clear();
-        for (const batch of nodeThumbnailBatches.values()) batch.controller.abort();
-        for (const thumbnail of nodeThumbnails.values()) thumbnail.finish(CANCELLED_THUMBNAIL);
       });
     },
   });
@@ -1149,74 +1205,6 @@ function captureBounds(value: unknown, content: Electron.Rectangle): Electron.Re
     throw new Error("Invalid capture bounds");
   }
   return bounds;
-}
-
-async function scheduleNodeThumbnail(projectId: string, nodeId: string, viewport: { width: number; height: number }, batchId: string): Promise<NodeThumbnailResult> {
-  let batch = nodeThumbnailBatches.get(batchId);
-  if (!batch) {
-    batch = { projectId, controller: new AbortController(), requests: 0 };
-    nodeThumbnailBatches.set(batchId, batch);
-  } else if (batch.projectId !== projectId) throw new Error("Invalid thumbnail batch");
-  batch.requests += 1;
-  const signal = batch.controller.signal;
-  return nodeThumbnailCaptures.run(
-    () => captureNodeThumbnail(projectId, nodeId, viewport, signal, batch.snapshot), signal,
-  ).catch((cause: unknown): NodeThumbnailResult => signal.aborted
-    ? CANCELLED_THUMBNAIL
-    : { captured: false, error: cause instanceof Error ? cause.message : String(cause) }).then((result) => {
-    // A cancelled capture says nothing about the Node; a failed one is kept for bug reports.
-    if (!result.captured && !signal.aborted) console.warn(`Node thumbnail "${nodeId}" was not captured: ${result.error}`);
-    return result;
-  }).finally(() => {
-    batch.requests -= 1;
-    if (!batch.requests) nodeThumbnailBatches.delete(batchId);
-  });
-}
-
-/**
- * Runs one Node in a hidden window. The page stores its own screenshot, with
- * the hash of what it ran, and then reports whether that worked, or why not.
- */
-async function captureNodeThumbnail(projectId: string, nodeId: string, viewport: { width: number; height: number }, signal: AbortSignal, snapshot?: PlayableThumbnailSnapshot): Promise<NodeThumbnailResult> {
-  if (!daemon || !mainWindow || signal.aborted) return CANCELLED_THUMBNAIL;
-  let finish!: (result: NodeThumbnailResult) => void;
-  const finished = new Promise<NodeThumbnailResult>((resolve) => { finish = resolve; });
-  const cancel = () => finish(CANCELLED_THUMBNAIL);
-  signal.addEventListener("abort", cancel, { once: true });
-  const timer = setTimeout(() => finish({ captured: false, error: `The Scene did not finish within ${NODE_THUMBNAIL_TIMEOUT_MS / 1000} seconds.` }), NODE_THUMBNAIL_TIMEOUT_MS);
-  let thumbnailWindow: BrowserWindow | undefined;
-  try {
-    const opening = createDesktopWindow({
-      runtime: daemon.runtime,
-      preloadPath: path.join(moduleDirectory, "preload.cjs"),
-      rendererUrl: useBuiltRenderer ? undefined : developmentRendererUrl,
-      rendererFile: useBuiltRenderer ? path.join(moduleDirectory, "../renderer/index.html") : undefined,
-      rendererHash: `#/thumbnail/${encodeURIComponent(projectId)}/${encodeURIComponent(nodeId)}`,
-      contentSize: fitPlaytestContentSize(viewport),
-      minWidth: 1,
-      minHeight: 1,
-      hidden: true,
-      beforeLoad: (window) => {
-        thumbnailWindow = window;
-        const id = window.webContents.id;
-        nodeThumbnails.set(id, { window, finish, snapshot });
-        window.once("closed", () => { nodeThumbnails.delete(id); finish({ captured: false, error: "The capture window closed." }); });
-      },
-    });
-    return await Promise.race([opening.then(() => finished), finished]);
-  } catch (cause) {
-    return { captured: false, error: cause instanceof Error ? cause.message : String(cause) };
-  } finally {
-    signal.removeEventListener("abort", cancel);
-    clearTimeout(timer);
-    if (thumbnailWindow && !thumbnailWindow.isDestroyed()) thumbnailWindow.destroy();
-  }
-}
-
-/** Each Scene's content hash, by Node ID, as the editor's build reports them. */
-function isSceneHashes(value: unknown): value is Record<string, string> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    && Object.values(value).every((hash) => typeof hash === "string" && /^[0-9a-f]{8,64}$/.test(hash));
 }
 
 /** `publisher/name`, encoded into the route. */

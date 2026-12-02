@@ -57,6 +57,22 @@ it("offers the current conversation's instructions from the conversation menu", 
   expect(entry()).toBeUndefined();
 });
 
+it("holds the conversations' order while the menu is open", async () => {
+  const conversation = (id: string, title: string, updatedAt: string) => ({ id, title, createdAt: updatedAt, updatedAt }) as never;
+  const first = conversation("c1", "First", "2026-11-13T00:00:00.000Z");
+  const second = conversation("c2", "Second", "2026-11-12T00:00:00.000Z");
+  const menu = (conversations: never[]) => (
+    <ConversationMenu conversations={conversations} disabled={false} onRename={vi.fn()} onSelect={vi.fn()} />
+  );
+  const titles = () => [...document.querySelectorAll(".conversation-option-title")].map((title) => title.textContent);
+  await act(async () => root.render(menu([first, second])));
+  await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Conversation history"]')!.click());
+  expect(titles()).toEqual(["First", "Second"]);
+  // Second changes and comes first, and a third arrives: the open list keeps its rows where they were.
+  await act(async () => root.render(menu([conversation("c3", "Third", "2026-11-15T00:00:00.000Z"), conversation("c2", "Second", "2026-11-14T00:00:00.000Z"), first])));
+  expect(titles()).toEqual(["First", "Second", "Third"]);
+});
+
 it("shows recorded prompt sections and tool summaries, copying only prompt text", async () => {
   instructions = {
     kind: "ohmygame",
@@ -91,7 +107,7 @@ it("shows recorded prompt sections and tool summaries, copying only prompt text"
 it("says what a coding agent is told and when a conversation hasn't started", async () => {
   instructions = { kind: "coding-agent", runtime: "codex-cli", text: "Use OhMyGame's tools." };
   await act(async () => root.render(<ConversationInstructionsDialog projectId="p1" conversationId="c1" onClose={vi.fn()} />));
-  expect(document.body.textContent).toContain("assembled from the current configuration");
+  expect(document.body.textContent).toContain("shows only the instructions OhMyGame adds");
   expect(document.querySelector(".conversation-instructions pre")?.textContent).toBe("Use OhMyGame's tools.");
 
   instructions = { kind: "ohmygame", started: false, sections: [], tools: [] };

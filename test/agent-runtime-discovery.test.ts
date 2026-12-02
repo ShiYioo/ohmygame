@@ -1,8 +1,12 @@
+import type { spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, expect, it, vi } from "vitest";
 import { probeModels } from "../src/daemon/agent-runtimes/discovery.js";
+import { setAgentProcessSpawner } from "../src/daemon/agent-runtimes/process.js";
 import { AgentRuntimeService } from "../src/daemon/agent-runtimes/service.js";
 
 const cleanup: Array<() => unknown | Promise<unknown>> = [];
@@ -98,7 +102,7 @@ it.skipIf(process.platform === "win32")("loads every page of the native Codex mo
 require("node:readline").createInterface({input:process.stdin}).on("line", line => {
   const m = JSON.parse(line);
   if (m.id === undefined) return;
-  const result = m.method === "thread/start" ? {thread:{id:"probe"},activePermissionProfile:{id:m.params.permissions}} : m.method === "model/list" ? (m.params.cursor ? {data:[{id:"second",supportedReasoningEfforts:[{reasoningEffort:"high"}]}]} : {data:[{id:"first"}],nextCursor:"page-2"}) : {};
+  const result = m.method === "thread/start" ? {thread:{id:"probe"},activePermissionProfile:{id:m.params.permissions}} : m.method === "model/list" ? (m.params.cursor ? {data:[{id:"second",supportedReasoningEfforts:[{reasoningEffort:"high"}],serviceTiers:[{id:"priority",name:"Fast",description:"2x speed"}]}]} : {data:[{id:"first",serviceTiers:[{id:"flex",name:"Flex",description:""}]}],nextCursor:"page-2"}) : {};
   console.log(JSON.stringify({id:m.id,result}));
 });
 `,
@@ -111,6 +115,46 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
     root,
   );
   expect(result.models.map((model) => model.id)).toEqual(["first", "second"]);
+  // Only the "priority" tier is fast mode.
+  expect(result.models.map((model) => model.fastMode)).toEqual([undefined, true]);
+});
+
+it("waits for Claude Code to close before returning its models", async () => {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const child = Object.assign(new EventEmitter(), {
+    stdin,
+    stdout,
+    stderr: new PassThrough(),
+  });
+  setAgentProcessSpawner((() => child) as unknown as typeof spawn);
+  cleanup.push(() => setAgentProcessSpawner(undefined));
+
+  stdin.once("data", (line: Buffer) => {
+    const { request_id } = JSON.parse(line.toString()) as { request_id: string };
+    const message = {
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id,
+        response: { models: [{ value: "sonnet", displayName: "Sonnet" }, { value: "opus", displayName: "Opus", supportsFastMode: true }] },
+      },
+    };
+    stdout.write(`${JSON.stringify(message)}\n`);
+  });
+  const stopping = once(stdin, "finish");
+  const result = probeModels("claude", "claude-code-cli", {}, os.tmpdir());
+
+  try {
+    await stopping;
+    const nextTurn = new Promise((resolve) => setImmediate(resolve, "stopping"));
+    expect(await Promise.race([result, nextTurn])).toBe("stopping");
+  } finally {
+    stdout.end();
+    child.emit("close", 0, null);
+  }
+  const models = (await result).models;
+  expect(models.map((model) => [model.id, model.fastMode])).toEqual([["sonnet", undefined], ["opus", true]]);
 });
 
 it("keeps the last reported usage limits across a restart", async () => {

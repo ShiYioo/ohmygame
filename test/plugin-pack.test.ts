@@ -1,15 +1,17 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { exportPlugin } from "../src/daemon/plugin-export.js";
 import { indexPluginPackage } from "../src/daemon/plugin-index.js";
-import { publishedFiles, stagePublished } from "../src/daemon/plugin-pack.js";
+import { packRelease, publishedFiles, stagePublished } from "../src/daemon/plugin-pack.js";
+import { extractArchive } from "../src/daemon/archive-extraction.js";
 import { PLUGIN_TEMPLATE_PARTS, pluginTemplate } from "../src/shared/plugin-template.js";
 import { checkFolder } from "../scripts/plugin-check.js";
 import { buildPluginPackages } from "../scripts/build-plugin-packages.js";
 import { PLUGIN_HOST_API_VERSION } from "../src/shared/plugin-manifest.js";
+import { apiVersionProblems } from "../scripts/plugin-api-version.js";
 
 const cleanup: string[] = [];
 afterEach(async () => {
@@ -97,6 +99,20 @@ describe("published files", () => {
     await expect(publishedFiles(root)).rejects.toThrow("files must be a list of paths");
   });
 
+  it("pack as a release archive at its top, the same each time, keeping what's executable", async () => {
+    const root = await folder({ ...plugin, "package.json": JSON.stringify({ name: "@acme/maker", version: "1.0.0", files: [".ohmygame-plugin", "skills/", "bin/"] }), "bin/run.sh": "#!/bin/sh\n" });
+    await chmod(path.join(root, "bin/run.sh"), 0o755);
+    const packed = await packRelease(root);
+    expect(packed.files).toEqual(await publishedFiles(root));
+    expect((await packRelease(root)).archive.equals(packed.archive)).toBe(true);
+    const archive = path.join(await folder({}), "release.zip");
+    await writeFile(archive, packed.archive);
+    const unpacked = path.join(path.dirname(archive), "unpacked");
+    await extractArchive(archive, unpacked, { maxEntries: 100, maxBytes: 1e6, error: (reason) => new Error(reason) });
+    expect((await readdir(unpacked, { recursive: true })).map((file) => file.split(path.sep).join("/")).filter((file) => packed.files.includes(file)).sort()).toEqual(packed.files);
+    if (process.platform !== "win32") expect((await stat(path.join(unpacked, "bin/run.sh"))).mode & 0o111).not.toBe(0);
+  });
+
   it("stage into a folder of their own, with project templates' .gitignore back", async () => {
     const root = await folder({
       ".ohmygame-plugin/plugin.json": JSON.stringify({ id: "acme/maker", version: "1.0.0", engines: { "ohmygame-api": "^2.0.0" }, displayName: "Maker", description: "Makes", contributes: { projectTypes: [{ id: "game", title: "Game", description: "A game", template: "./template", preview: "web" }] } }),
@@ -125,11 +141,12 @@ describe("plugin template", () => {
     const root = await folder(pluginTemplate({ publisher: "acme", name: "maker", displayName: "Maker", description: "Makes games", parts: PLUGIN_TEMPLATE_PARTS }));
     const packed = npmPack(root);
     expect(packed).toEqual(await publishedFiles(root));
-    expect(packed).not.toContain(".github/workflows/publish.yml");
+    expect(packed).not.toContain(".github/workflows/release.yml");
     expect(packed).toContain("template/gitignore");
   });
 
   it("refuses the Plugin Builder's publisher, and names that can't be ids", async () => {
+    expect(() => pluginTemplate({ publisher: "acme", name: "maker", displayName: " ", description: "Makes", parts: [] })).toThrow(/displayName/);
     const make = (publisher: string, name = "maker") => () => pluginTemplate({ publisher, name, displayName: "Maker", description: "Makes", parts: [] });
     expect(make("personal")).toThrow("kept for OhMyGame");
     // OhMyGame makes its own plugins for its npm scope, and the check takes them.
@@ -158,6 +175,20 @@ describe("plugin packages for authors", () => {
       expect(JSON.parse(await readFile(path.join("packages", name, "package.json"), "utf8")).version, name).toBe(PLUGIN_HOST_API_VERSION);
       expect(await readFile(path.join("packages", name, "LICENSE"), "utf8"), name).toBe(license);
     }
+  });
+
+  it("raise the plugin API's minor at most once per release, with its row in the guide", async () => {
+    const docs = await readFile("docs/plugins.md", "utf8");
+    expect(apiVersionProblems(PLUGIN_HOST_API_VERSION, PLUGIN_HOST_API_VERSION, docs)).toEqual([]);
+    const table = "| 2.4.0 | a |\n| 2.5.0 | b |\n| 2.6.0 | c |\n| 3.0.0 | d |\n| 2.5.1 | e |";
+    expect(apiVersionProblems("2.4.0", "2.4.0", table)).toEqual([]);
+    expect(apiVersionProblems("2.4.0", "2.5.0", table)).toEqual([]);
+    expect(apiVersionProblems("2.4.0", "3.0.0", table)).toEqual([]);
+    expect(apiVersionProblems("2.4.0", "2.6.0", table)).toEqual([expect.stringContaining("every addition since shares 2.5.0")]);
+    expect(apiVersionProblems("2.5.0", "2.4.0", table)).toEqual([expect.stringContaining("older than 2.5.0")]);
+    expect(apiVersionProblems("2.4.0", "2.5.1", table)).toEqual([expect.stringContaining("the version a release adds is 2.5.0")]);
+    expect(apiVersionProblems("2.4.0", "3.1.0", table)).toEqual([expect.stringContaining("a new format starts at 3.0.0"), expect.stringContaining("no row for 3.1.0")]);
+    expect(apiVersionProblems("2.6.0", "2.7.0", table)).toEqual([expect.stringContaining("no row for 2.7.0")]);
   });
 
   it.skipIf(!npm)("make a plugin, check it and pack it from their built files", { timeout: 60_000 }, async () => {

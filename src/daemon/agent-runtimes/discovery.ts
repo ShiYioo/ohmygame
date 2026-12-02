@@ -27,11 +27,13 @@ import {
   agentEnvironment,
   commonBinaryDirectories,
   loginShellPath,
+  windowsStorePackageRoots,
 } from "./environment.js";
 import { leaseAgentDirectory } from "./process-recovery.js";
 import { AgentProcess } from "./process.js";
 import { probeAcpModels } from "./acp.js";
 import {
+  CODEX_FAST_TIER,
   CodexAppServer,
   codexLimits,
   checkCodexCompatibility,
@@ -49,6 +51,8 @@ const ACP_PROBE_TIMEOUT_MS = 45_000;
 
 export interface ResolvedBinary {
   path: string;
+  /** Current filesystem target, resolved while checking the candidate. */
+  realPath: string;
   source: AgentRuntimeBinarySource;
   /** Changes when the CLI is updated in place, so a cached probe is not trusted past it. */
   signature: string;
@@ -62,12 +66,14 @@ export function isCodexNpmShim(binaryPath: string): boolean {
   );
 }
 
-/** A script that can be chosen as a CLI: an npm shim of Codex, OpenCode or an ACP agent, which is read instead of run. */
+/** A script that can be chosen as a CLI: an npm shim of Codex, Claude Code, OpenCode or an ACP agent, which is read instead of run. */
 export function isReadableShim(id: AgentRuntimeId, binaryPath: string): boolean {
   if (id === "codex-cli") return isCodexNpmShim(binaryPath);
-  if (id === "opencode-cli")
-    return process.platform === "win32" && npmShimTarget(binaryPath) !== undefined;
-  return process.platform === "win32" && Boolean(agentRuntimeDefinition(id).acp) && npmShimTarget(binaryPath) !== undefined;
+  return (
+    process.platform === "win32" &&
+    (id === "claude-code-cli" || id === "opencode-cli" || Boolean(agentRuntimeDefinition(id).acp)) &&
+    npmShimTarget(binaryPath) !== undefined
+  );
 }
 
 /**
@@ -75,8 +81,8 @@ export function isReadableShim(id: AgentRuntimeId, binaryPath: string): boolean 
  * those on PATH, the login shell's PATH, the usual install folders and the
  * copies other apps bundle. A computer often has several, such as an old
  * global npm install next to the Codex in the ChatGPT app, and the oldest one
- * found first may not know the account's current models. The result is an
- * absolute path that is then always run as is.
+ * found first may not know the account's current models. The result includes
+ * both the selected absolute path and its current filesystem target.
  */
 export async function resolveBinary(
   id: AgentRuntimeId,
@@ -93,7 +99,10 @@ export async function resolveBinary(
   const candidates = override
     ? [{ path: override, source: "manual" as const }]
     : [
-        ...(await searchCandidates(definition.binaries, Boolean(definition.acp))),
+        ...(await searchCandidates(
+          definition.binaries,
+          Boolean(definition.acp) || id === "claude-code-cli",
+        )),
         ...(definition.bundledPaths?.[process.platform] ?? []).map(
           (candidate) => ({
             ...candidate,
@@ -136,6 +145,15 @@ export async function resolveBinary(
               source: "codex-app",
             });
       }
+      // The copy inside the Store package is the one the Codex app runs.
+      for (const directory of await windowsStorePackageRoots(
+        "OpenAI.Codex_",
+        recheck,
+      ))
+        candidates.push({
+          path: path.join(directory, "app", "resources", "codex.exe"),
+          source: "codex-app",
+        });
     }
   }
   // OpenCode's npm package likewise keeps its native CLI inside the package,
@@ -187,6 +205,7 @@ export async function resolveBinary(
       seen.add(target);
       found.push({
         ...candidate,
+        realPath: target,
         signature: `${candidate.path}:${info.size}:${info.mtimeMs}`,
       });
     } catch {
@@ -277,7 +296,7 @@ async function searchCandidates(
       if (folder && !directories.has(folder)) directories.set(folder, source);
   // Node cannot start a .cmd or .bat script, such as an npm shim, without a
   // shell, and the CLIs' long JSON arguments are not safe to pass through one.
-  // An ACP agent npm installed is found by its shim, which is read, not run.
+  // For supported npm installs, find the shim and read its launch target.
   const extensions = process.platform === "win32" ? (npmShims ? [".exe", ".cmd"] : [".exe"]) : [""];
   return [...directories].flatMap(([directory, source]) =>
     names.flatMap((name) =>
@@ -415,6 +434,7 @@ export async function probeModels(
     modelId: string,
     label: string,
     levels: readonly string[],
+    fastMode = false,
   ): AgentModel => ({
     provider: id,
     id: modelId,
@@ -422,6 +442,7 @@ export async function probeModels(
     providerName: name,
     reasoningLevels: [],
     nativeReasoningLevels: [...new Set(levels)],
+    ...(fastMode ? { fastMode } : {}),
   });
   if (definition.acp) {
     const listed = await probeAcpModels(
@@ -446,6 +467,7 @@ export async function probeModels(
           entry.value,
           entry.displayName,
           entry.supportsEffort ? (entry.supportedEffortLevels ?? []) : [],
+          entry.supportsFastMode === true,
         ),
       ),
     };
@@ -486,6 +508,11 @@ export async function probeModels(
                   ),
                 )
               : [],
+            // Codex offers fast mode as the "priority" service tier.
+            Array.isArray(entry.serviceTiers) &&
+              entry.serviceTiers.some(
+                (tier) => (tier as { id?: unknown } | null)?.id === CODEX_FAST_TIER,
+              ),
           ),
         );
       return {
@@ -550,6 +577,7 @@ interface ClaudeModel {
   displayName: string;
   supportsEffort?: boolean;
   supportedEffortLevels?: string[];
+  supportsFastMode?: boolean;
 }
 
 /** Claude Code lists its models over its control protocol, without a model request. */
@@ -558,18 +586,11 @@ async function claudeModels(
   env: Record<string, string>,
   cwd: string,
 ): Promise<ClaudeModel[]> {
-  return new Promise((resolve, reject) => {
+  let child: AgentProcess | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const catalog = new Promise<ClaudeModel[]>((resolve, reject) => {
     const id = `models-${randomUUID()}`;
-    let settled = false;
-    const finish = (result: ClaudeModel[] | Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      void child.stop();
-      if (result instanceof Error) reject(result);
-      else resolve(result);
-    };
-    const child = new AgentProcess({
+    const cli = new AgentProcess({
       binaryPath,
       args: [
         "-p",
@@ -601,7 +622,7 @@ async function claudeModels(
           const isInitialize = message.response?.request_id === `init-${id}`;
           if (!isInitialize && message.response?.request_id !== id) return;
           if (message.response.subtype === "error")
-            finish(
+            reject(
               cliProbeError(
                 "Claude Code",
                 message.response.error ??
@@ -616,9 +637,9 @@ async function claudeModels(
             );
             // Older CLIs return the catalog during initialize; newer CLIs
             // expose list_models. Neither operation sends a model request.
-            if (models.length || !isInitialize) finish(models);
+            if (models.length || !isInitialize) resolve(models);
             else
-              child.write({
+              cli.write({
                 type: "control_request",
                 request_id: id,
                 request: { subtype: "list_models" },
@@ -629,7 +650,7 @@ async function claudeModels(
         }
       },
       onExit: (_code, _signal, stderr) =>
-        finish(
+        reject(
           cliProbeError(
             "Claude Code",
             stderr.trim().split("\n").at(-1) ||
@@ -637,11 +658,12 @@ async function claudeModels(
           ),
         ),
     });
-    const timer = setTimeout(
-      () => finish(new Error("Claude Code did not list its models in time")),
+    child = cli;
+    timer = setTimeout(
+      () => reject(new Error("Claude Code did not list its models in time")),
       PROBE_TIMEOUT_MS,
     );
-    child.write({
+    cli.write({
       type: "control_request",
       request_id: `init-${id}`,
       request: {
@@ -649,6 +671,13 @@ async function claudeModels(
         sdkMcpServers: ["ohmygame"],
         hooks: { PreToolUse: [{ hookCallbackIds: ["ohmygame-policy"] }] },
       },
+    });
+  });
+  return catalog.finally(() => {
+    clearTimeout(timer);
+    // Windows can hold the probe directory open while the CLI is shutting down.
+    return child?.stop().catch((cause: unknown) => {
+      console.warn("Could not stop the Claude Code model probe", cause);
     });
   });
 }

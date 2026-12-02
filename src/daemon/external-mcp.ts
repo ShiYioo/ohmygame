@@ -19,6 +19,7 @@ import {
   type ExternalMcpEndpoint,
 } from "../shared/external-mcp.js";
 import { matchesBearerToken } from "./access.js";
+import { MEDIA_MODEL_QUERY } from "./agent-media-models.js";
 import { CANCEL_GENERATION } from "./agent-tools.js";
 import type { NativeToolResult } from "./agent-runtimes/native-session.js";
 import { ToolBridge, type BridgeTool } from "./agent-runtimes/tool-bridge.js";
@@ -28,6 +29,7 @@ const MCP_PROTOCOL_VERSION = "2025-06-18";
 /** Project tools external agents may call. Their names and schemas are the public contract. */
 export const EXTERNAL_PROJECT_TOOLS = [
   "list_background_removal_models",
+  MEDIA_MODEL_QUERY,
   "generate_image",
   "remove_image_background",
   "generate_video",
@@ -38,11 +40,12 @@ export const EXTERNAL_PROJECT_TOOLS = [
   "project_guide",
   "canvas_initialize",
   "generate_canvas_media",
+  "asset_search",
   "game_use",
   "browser_use",
+  "panel_screenshot",
   "web_fetch",
-  "playable_add_node",
-  "playable_check",
+  "fork_plugin",
 ] as const;
 
 /** Tools that call a media provider and may take minutes; they run as jobs that outlive the request. */
@@ -61,8 +64,6 @@ const UNAVAILABLE_HINTS: Record<string, string> = {
   browser_use: "It needs this project open in the OhMyGame desktop app.",
   game_use:
     "It needs the OhMyGame desktop app and a project with a game preview.",
-  playable_add_node: "It needs an Interactive Story project.",
-  playable_check: "It needs an Interactive Story project.",
 };
 
 /** Below Codex's default 60-second MCP tool timeout. */
@@ -73,8 +74,9 @@ const FINISHED_JOB_RETENTION_MS = 6 * 60 * 60_000;
 const INSTRUCTIONS = [
   "OhMyGame's tools for game projects: image, video, 3D and audio generation with the person's configured providers, the Design and Asset Canvas, and playtesting the game in a real window.",
   "Every tool except list_projects and open_project acts on one OhMyGame project. Working in a project folder selects it; otherwise call list_projects and open_project.",
+  `Call ${MEDIA_MODEL_QUERY} when you need to know the selected project’s effective model or its capabilities.`,
   "Generation tools return their result when it is ready within about 45 seconds; otherwise they return a jobId. Call wait_job with it until the job finishes, and do not start the same generation again.",
-  "Generated files are saved in the project workspace and its asset library; results name each file's workspace-relative path. Read them with your own file tools.",
+  "Generated files are saved in the project workspace; results name each file's workspace-relative path. Read them with your own file tools.",
 ].join("\n");
 
 const OWN_TOOLS: BridgeTool[] = [
@@ -398,7 +400,10 @@ export class ExternalMcpService {
   /** Turning the feature off or closing the daemon ends every session; running jobs keep going. */
   async #revoke(): Promise<void> {
     this.#token = undefined;
-    await rm(this.#endpointPath, { force: true });
+    // A file left behind names a token that is no longer accepted, so it must not keep the sessions open.
+    await rm(this.#endpointPath, { force: true }).catch((cause: unknown) =>
+      console.warn("Could not remove the endpoint file for outside agents", cause),
+    );
     await Promise.allSettled(
       [...this.#sessions.values()].map((session) => this.#endSession(session)),
     );

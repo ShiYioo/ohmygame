@@ -29,10 +29,18 @@ const electron = vi.hoisted(() => {
     permissionHandler?: (contents: unknown, permission: string, callback: (allowed: boolean) => void, details: { requestingUrl: string; isMainFrame: boolean }) => void;
     downloadHandler?: (event: { preventDefault(): void }) => void;
     requestErrorHandler?: (details: Record<string, unknown>) => void;
+    requestStartHandler?: (details: Record<string, unknown>, callback: (response: object) => void) => void;
+    requestDoneHandler?: (details: Record<string, unknown>) => void;
+    proxy?: { proxyRules: string; proxyBypassRules: string };
+    setProxy = vi.fn(async (config: { proxyRules: string; proxyBypassRules: string }) => { this.proxy = config; });
     setPermissionCheckHandler = vi.fn((handler) => { this.permissionCheckHandler = handler; });
     setPermissionRequestHandler = vi.fn((handler) => { this.permissionHandler = handler; });
     on = vi.fn((event: string, handler) => { if (event === "will-download") this.downloadHandler = handler; });
-    readonly webRequest = { onErrorOccurred: vi.fn((handler) => { this.requestErrorHandler = handler; }) };
+    readonly webRequest = {
+      onErrorOccurred: vi.fn((handler) => { this.requestErrorHandler = handler; }),
+      onBeforeRequest: vi.fn((handler) => { this.requestStartHandler = handler; }),
+      onCompleted: vi.fn((handler) => { this.requestDoneHandler = handler; }),
+    };
   }
 
   const windows: FakeWindow[] = [];
@@ -45,6 +53,7 @@ const electron = vi.hoisted(() => {
     navigateHandler?: (event: { preventDefault(): void }, url: string) => void;
     redirectHandler?: (event: { preventDefault(): void }, url: string) => void;
     consoleHandler?: (details: { level: "error"; message: string; sourceId: string; lineNumber: number }) => void;
+    navigationStartHandler?: (event: { isMainFrame: boolean; isSameDocument: boolean }) => void;
     closeHandler?: (event: { preventDefault(): void }) => void;
     closedHandler?: () => void;
     readonly setContentSize = vi.fn();
@@ -52,6 +61,10 @@ const electron = vi.hoisted(() => {
     readonly showInactive = vi.fn();
     readonly hide = vi.fn();
     readonly loadURL = vi.fn(async (url: string) => { this.loadedUrl = url; });
+    /** Page load listeners, for a reload. */
+    readonly loadListeners = new Map<string, Set<(...args: any[]) => void>>();
+    /** How the next reload ends. */
+    reloadOutcome: "finish" | "fail" = "finish";
     /** Child frames of the page, such as a Playable Nodes sandbox. */
     readonly childFrames: { url: string; executeJavaScript: (script: string) => Promise<unknown> }[] = [];
     frameBoxes: { url: string; x: number; y: number; scaleX: number; scaleY: number }[] = [];
@@ -73,6 +86,18 @@ const electron = vi.hoisted(() => {
         if (event === "will-navigate") this.navigateHandler = handler;
         if (event === "will-redirect") this.redirectHandler = handler;
         if (event === "console-message") this.consoleHandler = handler;
+        if (event === "did-start-navigation") this.navigationStartHandler = handler;
+        if (event === "did-finish-load" || event === "did-fail-load") {
+          if (!this.loadListeners.has(event)) this.loadListeners.set(event, new Set());
+          this.loadListeners.get(event)!.add(handler);
+        }
+      }),
+      off: vi.fn((event: string, handler: any) => { this.loadListeners.get(event)?.delete(handler); }),
+      reload: vi.fn(() => {
+        setTimeout(() => {
+          if (this.reloadOutcome === "finish") for (const listener of [...this.loadListeners.get("did-finish-load") ?? []]) listener();
+          else for (const listener of [...this.loadListeners.get("did-fail-load") ?? []]) listener({}, -105, "ERR_NAME_NOT_RESOLVED", this.loadedUrl, true);
+        }, 0);
       }),
       executeJavaScript: vi.fn(async (script: string): Promise<unknown> => {
         if (script.includes('deepQueryAll("iframe")')) return this.frameBoxes;
@@ -197,16 +222,16 @@ describe("electron playtest driver", () => {
   });
 
   it("records a session and reports the saved file", async () => {
-    const recording = { assetId: "asset-1", name: "Agent playtest.mp4", duration: 4, bytes: 100 };
+    const recording = { path: ".ohmygame/media/imported/Agent playtest.mp4", name: "Agent playtest.mp4", duration: 4, bytes: 100 };
     const recorder = { start: vi.fn(async () => ({ outcome: Promise.resolve(recording) })), stop: vi.fn() };
     const driver = new ElectronPlaytestDriver(undefined, undefined, recorder);
     const opened = await driver.request({ operation: "open", target: { runtime: "web", url: "http://127.0.0.1:43123/" }, viewport: { width: 800, height: 600 } });
     if (opened.operation !== "open") throw new Error("Expected a session");
     const sessionId = opened.snapshot.sessionId;
     await expect(driver.request({ operation: "recordStop", sessionId })).rejects.toThrow("not recording");
-    await expect(driver.request({ operation: "recordStart", sessionId })).resolves.toEqual({ operation: "recordStart", sessionId, maxSeconds: 60 });
-    expect(recorder.start).toHaveBeenCalledWith(`agent:${sessionId}`, electron.windows[0]!.webContents, { title: "Agent playtest", maxSeconds: 60 });
-    await expect(driver.request({ operation: "recordStart", sessionId })).rejects.toThrow("already recorded");
+    await expect(driver.request({ operation: "recordStart", sessionId, projectId: "forest" })).resolves.toEqual({ operation: "recordStart", sessionId, maxSeconds: 60 });
+    expect(recorder.start).toHaveBeenCalledWith(`agent:${sessionId}`, electron.windows[0]!.webContents, { title: "Agent playtest", maxSeconds: 60, projectId: "forest" });
+    await expect(driver.request({ operation: "recordStart", sessionId, projectId: "forest" })).rejects.toThrow("already recorded");
     await expect(driver.request({ operation: "recordStop", sessionId })).resolves.toEqual({ operation: "recordStop", sessionId, recording });
     expect(recorder.stop).toHaveBeenCalledWith(`agent:${sessionId}`);
     driver.close();
@@ -217,7 +242,7 @@ describe("electron playtest driver", () => {
     const driver = new ElectronPlaytestDriver(undefined, undefined, recorder);
     const opened = await driver.request({ operation: "open", target: { runtime: "web", url: "http://127.0.0.1:43123/" }, viewport: { width: 800, height: 600 } });
     if (opened.operation !== "open") throw new Error("Expected a session");
-    await driver.request({ operation: "recordStart", sessionId: opened.snapshot.sessionId });
+    await driver.request({ operation: "recordStart", sessionId: opened.snapshot.sessionId, projectId: "forest" });
     await driver.request({ operation: "close", sessionId: opened.snapshot.sessionId });
     expect(recorder.stop).toHaveBeenCalledWith(`agent:${opened.snapshot.sessionId}`);
   });
@@ -226,7 +251,7 @@ describe("electron playtest driver", () => {
     const driver = new ElectronPlaytestDriver();
     const opened = await driver.request({ operation: "open", target: { runtime: "web", url: "http://127.0.0.1:43123/" }, viewport: { width: 800, height: 600 } });
     if (opened.operation !== "open") throw new Error("Expected a session");
-    await expect(driver.request({ operation: "recordStart", sessionId: opened.snapshot.sessionId })).rejects.toThrow("not available");
+    await expect(driver.request({ operation: "recordStart", sessionId: opened.snapshot.sessionId, projectId: "forest" })).rejects.toThrow("not available");
     driver.close();
   });
 
@@ -305,6 +330,37 @@ describe("electron playtest driver", () => {
     expect(pointerLock).toHaveBeenCalledWith(true);
     expect(keyboardLock).toHaveBeenCalledWith(true);
     expect(crossOrigin).toHaveBeenCalledWith(false);
+    driver.close();
+  });
+
+  it("doesn't report what a page dropped by leaving as failed requests", async () => {
+    const driver = new ElectronPlaytestDriver();
+    const opened = await driver.request({ operation: "open", target: { runtime: "web", url: "http://127.0.0.1:43123/" }, viewport: { width: 800, height: 600 } });
+    if (opened.operation !== "open") throw new Error("Expected open result");
+    const window = electron.windows[0]!;
+    const session = window.session;
+    const webContentsId = window.webContents.id;
+    const start = (id: number, url: string) => session.requestStartHandler!({ id, url, webContentsId }, vi.fn());
+    const fail = (id: number, url: string, error: string) => session.requestErrorHandler!({ id, url, error, webContentsId, timestamp: Date.now() });
+
+    start(1, "http://127.0.0.1:43123/__ohmygame_preview_bridge__.js?document=1&events=1");
+    start(2, "http://127.0.0.1:43123/battle.mp3");
+    start(3, "http://127.0.0.1:43123/missing.png");
+    window.navigationStartHandler!({ isMainFrame: true, isSameDocument: true });
+    fail(3, "http://127.0.0.1:43123/missing.png", "net::ERR_FAILED");
+    // Leaving for the sign-in page drops what the page was still loading.
+    window.navigationStartHandler!({ isMainFrame: true, isSameDocument: false });
+    fail(1, "http://127.0.0.1:43123/__ohmygame_preview_bridge__.js?document=1&events=1", "net::ERR_FAILED");
+    fail(2, "http://127.0.0.1:43123/battle.mp3", "net::ERR_ABORTED");
+    start(4, "http://127.0.0.1:43124/sign-in.css");
+    fail(4, "http://127.0.0.1:43124/sign-in.css", "net::ERR_FAILED");
+
+    const inspected = await driver.request({ operation: "inspect", sessionId: opened.snapshot.sessionId });
+    if (inspected.operation !== "inspect") throw new Error("Expected inspect result");
+    expect((inspected.snapshot as PlaytestSnapshot).failedRequests.map(({ url, error }) => ({ url, error }))).toEqual([
+      { url: "http://127.0.0.1:43123/missing.png", error: "net::ERR_FAILED" },
+      { url: "http://127.0.0.1:43124/sign-in.css", error: "net::ERR_FAILED" },
+    ]);
     driver.close();
   });
 
@@ -529,6 +585,45 @@ describe("electron playtest driver", () => {
       operation: "capture",
       capture: { mediaType: "image/jpeg", data: Buffer.from("jpeg:1200x801:80").toString("base64"), width: 1200, height: 801 },
     });
+    driver.close();
+  });
+});
+
+describe("what plugins' game sessions add", () => {
+  it("sends a session's traffic, loopback included, through its own proxy before the game loads, when asked", async () => {
+    const driver = new ElectronPlaytestDriver();
+    const opened = await driver.request({ operation: "open", target: { runtime: "web", url: "http://127.0.0.1:43123/" }, viewport: { width: 800, height: 600 }, networkControl: true });
+    if (opened.operation !== "open") throw new Error("Expected open result");
+    const window = electron.windows[0]!;
+    expect(window.session.proxy).toEqual({ proxyRules: expect.stringMatching(/^socks5:\/\/127\.0\.0\.1:\d+$/), proxyBypassRules: "<-loopback>" });
+    expect(window.session.setProxy.mock.invocationCallOrder[0]).toBeLessThan(window.loadURL.mock.invocationCallOrder[0]!);
+
+    expect((await driver.request({ operation: "network", sessionId: opened.snapshot.sessionId, online: false })).operation).toBe("network");
+    expect((await driver.request({ operation: "network", sessionId: opened.snapshot.sessionId, online: true })).operation).toBe("network");
+    driver.close();
+  });
+
+  it("can't take a session off line that was opened without network control", async () => {
+    const driver = new ElectronPlaytestDriver();
+    const opened = await driver.request({ operation: "open", target: { runtime: "web", url: "http://127.0.0.1:43123/" }, viewport: { width: 800, height: 600 } });
+    if (opened.operation !== "open") throw new Error("Expected open result");
+    expect(electron.windows[0]!.session.setProxy).not.toHaveBeenCalled();
+    await expect(driver.request({ operation: "network", sessionId: opened.snapshot.sessionId, online: false })).rejects.toThrow("opened without network control");
+    driver.close();
+  });
+
+  it("reloads the page and waits for it, or says why it failed", async () => {
+    const driver = new ElectronPlaytestDriver();
+    const opened = await driver.request({ operation: "open", target: { runtime: "web", url: "http://127.0.0.1:43123/" }, viewport: { width: 800, height: 600 } });
+    if (opened.operation !== "open") throw new Error("Expected open result");
+    const window = electron.windows[0]!;
+    const reloaded = await driver.request({ operation: "reload", sessionId: opened.snapshot.sessionId });
+    expect(reloaded.operation).toBe("reload");
+    expect(window.contents.reload).toHaveBeenCalledTimes(1);
+    expect(window.loadListeners.get("did-finish-load")?.size).toBe(0);
+
+    window.reloadOutcome = "fail";
+    await expect(driver.request({ operation: "reload", sessionId: opened.snapshot.sessionId })).rejects.toThrow("The game failed to reload: ERR_NAME_NOT_RESOLVED");
     driver.close();
   });
 });

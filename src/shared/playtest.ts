@@ -62,7 +62,7 @@ export function supportsGameUseOperation(capabilities: GameUseCapabilities, oper
 
 export const WEB_GAME_USE_CAPABILITIES: GameUseCapabilities = {
   runtime: "web",
-  projectTypes: ["web-game", "interactive-story", "general"],
+  projectTypes: ["web-game", "general"],
   input: ["pointer", "keyboard", "text", "touch", "resize"],
   observation: ["screenshot", "video", "dom", "canvas", "console", "network"],
   deterministic: [],
@@ -210,18 +210,29 @@ export interface PlaytestWatchState {
 
 export type PlaytestRequest =
   /** Left out, a plugin's runtime uses the game's own size; the web runtime always gets one. */
-  | { operation: "open"; target: GameUseOpenTarget; viewport?: PlaytestViewport }
+  | {
+    operation: "open";
+    target: GameUseOpenTarget;
+    viewport?: PlaytestViewport;
+    /** The web runtime: lets `network` take the session off and on line, connections it has open included. */
+    networkControl?: boolean;
+  }
   | { operation: "inspect"; sessionId: string }
   | { operation: "act"; sessionId: string; actions: PlaytestAction[] }
   /** `samples` are milliseconds after the start, in increasing order. */
   | { operation: "actTogether"; players: PlaytestPlayerActions[]; samples?: number[] }
   | { operation: "capture"; sessionId: string }
   | { operation: "captureFrame"; sessionId: string; frame: number }
-  /** `title` names the recording in the Library; the agent's are "Agent playtest". */
-  | { operation: "recordStart"; sessionId: string; title?: string }
+  /** `title` names the recording in the project's media; the agent's are "Agent playtest". */
+  /** `projectId`: the project whose media keeps the recording. */
+  | { operation: "recordStart"; sessionId: string; projectId: string; title?: string }
   | { operation: "recordStop"; sessionId: string }
   | { operation: "close"; sessionId: string }
-  | { operation: "closeAll" };
+  | { operation: "closeAll" }
+  /** A plugin's `context.game`, on the web runtime: reloads the page, keeping its storage, as a player refreshing. */
+  | { operation: "reload"; sessionId: string }
+  /** A plugin's `context.game`, for a session opened with `networkControl`: off line ends every connection and refuses new ones. */
+  | { operation: "network"; sessionId: string; online: boolean };
 
 export type PlaytestResult =
   | { operation: "open"; snapshot: GameUseSnapshot }
@@ -233,7 +244,9 @@ export type PlaytestResult =
   | { operation: "captureFrame"; capture: PlaytestCapture }
   | { operation: "recordStart"; sessionId: string; maxSeconds: number }
   | { operation: "recordStop"; sessionId: string; recording: GameRecordingSaved }
-  | { operation: "close" | "closeAll" };
+  | { operation: "close" | "closeAll" }
+  | { operation: "reload"; snapshot: GameUseSnapshot }
+  | { operation: "network"; snapshot: GameUseSnapshot };
 
 export interface GameRuntimeAdapter {
   readonly available: boolean;

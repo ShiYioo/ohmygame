@@ -1,4 +1,5 @@
 import { keyboardEvent, abortableDelay, TARGET_HELPERS, TARGET_POINT_SCRIPT, FOCUS_TARGET_SCRIPT } from "./page-input.js";
+import { SwitchableProxy } from "./playtest-network.js";
 import { randomUUID } from "node:crypto";
 import { BrowserWindow, type NativeImage, type WebFrameMain } from "electron";
 import {
@@ -36,6 +37,8 @@ interface PlaytestSession {
   ready: boolean;
   logs: PlaytestLog[];
   failedRequests: PlaytestFailedRequest[];
+  /** What `network` takes off line, for a session opened with network control. */
+  proxy?: SwitchableProxy;
   idleTimer?: ReturnType<typeof setTimeout>;
   /** Settles when the recording in progress, or one that hit its time limit, has been saved. */
   recording?: Promise<GameRecordingSaved>;
@@ -54,6 +57,8 @@ type FrameElements = Pick<PlaytestSnapshot, "elements"> & { text: string };
 
 const MAX_LOGS = 100;
 const MAX_FAILED_REQUESTS = 100;
+/** How Chromium reports a request its page dropped by leaving. */
+const LEFT_PAGE_ERRORS = new Set(["net::ERR_FAILED", "net::ERR_ABORTED"]);
 const MAX_SESSIONS = 4;
 /** Sessions the agent leaves open are closed after this long without a request. */
 const IDLE_TIMEOUT_MS = 10 * 60_000;
@@ -96,13 +101,15 @@ export class ElectronPlaytestDriver implements GameRuntimeAdapter {
   async request(request: PlaytestRequest, signal?: AbortSignal): Promise<PlaytestResult> {
     signal?.throwIfAborted();
     switch (request.operation) {
-      case "open": return { operation: "open", snapshot: await this.#open(request.target, request.viewport ?? { width: 1280, height: 720 }, signal) };
+      case "open": return { operation: "open", snapshot: await this.#open(request.target, request.viewport ?? { width: 1280, height: 720 }, signal, request.networkControl) };
+      case "reload": return { operation: "reload", snapshot: await this.#reload(this.#activeSession(request.sessionId), signal) };
+      case "network": return { operation: "network", snapshot: await this.#network(this.#activeSession(request.sessionId), request.online, signal) };
       case "inspect": return { operation: "inspect", snapshot: await this.#inspect(this.#activeSession(request.sessionId), signal) };
       case "act": return { operation: "act", snapshot: await this.#act(this.#activeSession(request.sessionId), request.actions, signal) };
       case "actTogether": return { operation: "actTogether", ...await this.#actTogether(request.players, request.samples ?? [], signal) };
       case "capture": return { operation: "capture", capture: await this.#capture(this.#activeSession(request.sessionId), signal) };
       case "captureFrame": throw new Error("The web game runtime captures the current frame; use capture");
-      case "recordStart": return await this.#recordStart(this.#activeSession(request.sessionId), request.title);
+      case "recordStart": return await this.#recordStart(this.#activeSession(request.sessionId), request.projectId, request.title);
       case "recordStop": return await this.#recordStop(this.#activeSession(request.sessionId));
       case "close":
         this.#close(request.sessionId);
@@ -117,7 +124,7 @@ export class ElectronPlaytestDriver implements GameRuntimeAdapter {
     for (const id of [...this.#sessions.keys()]) this.#close(id);
   }
 
-  async #open(target: GameUseOpenTarget, viewport: PlaytestViewport, signal?: AbortSignal): Promise<PlaytestSnapshot> {
+  async #open(target: GameUseOpenTarget, viewport: PlaytestViewport, signal?: AbortSignal, networkControl = false): Promise<PlaytestSnapshot> {
     if (target.runtime !== "web") throw new Error(`Electron game use does not support the ${target.runtime} runtime`);
     const url = validatedPlaytestUrl(target.url);
     validateViewport(viewport);
@@ -158,6 +165,7 @@ export class ElectronPlaytestDriver implements GameRuntimeAdapter {
     });
     window.once("closed", () => {
       clearTimeout(state.idleTimer);
+      state.proxy?.close();
       this.#closingSessions.delete(id);
       if (this.#sessions.delete(id)) this.#publishWatchState();
     });
@@ -194,8 +202,24 @@ export class ElectronPlaytestDriver implements GameRuntimeAdapter {
         details.isMainFrame && sameOrigin(details.requestingUrl, state.origin));
     });
     webContents.session.on("will-download", (event) => event.preventDefault());
+    // A page that leaves, for the local sign-in page or a reload, drops what it was still loading, such as
+    // the bridge's event stream or a sound. Chromium reports those as ERR_FAILED or ERR_ABORTED, which the game
+    // didn't cause, so a request that started before the page last began to leave doesn't fail that way.
+    let pageLoad = 0;
+    const startedOnPage = new Map<number, number>();
+    webContents.on("did-start-navigation", (event) => {
+      if (event.isMainFrame && !event.isSameDocument) pageLoad += 1;
+    });
+    webContents.session.webRequest.onBeforeRequest((details, callback) => {
+      if (details.webContentsId === undefined || details.webContentsId === webContentsId) startedOnPage.set(details.id, pageLoad);
+      callback({});
+    });
+    webContents.session.webRequest.onCompleted((details) => startedOnPage.delete(details.id));
     webContents.session.webRequest.onErrorOccurred((details) => {
       if (details.webContentsId !== undefined && details.webContentsId !== webContentsId) return;
+      const startedOn = startedOnPage.get(details.id);
+      startedOnPage.delete(details.id);
+      if (startedOn !== undefined && startedOn < pageLoad && LEFT_PAGE_ERRORS.has(details.error)) return;
       state.failedRequests.push({
         url: details.url,
         error: details.error,
@@ -208,6 +232,12 @@ export class ElectronPlaytestDriver implements GameRuntimeAdapter {
 
     try {
       window.webContents.debugger.attach("1.3");
+      if (networkControl) {
+        // Everything the window loads goes through its own proxy, loopback included, so `network` can cut it.
+        state.proxy = new SwitchableProxy();
+        const port = await state.proxy.listen();
+        await webContents.session.setProxy({ proxyRules: `socks5://127.0.0.1:${port}`, proxyBypassRules: "<-loopback>" });
+      }
       await window.loadURL(url.href);
       signal?.throwIfAborted();
       state.ready = true;
@@ -222,11 +252,44 @@ export class ElectronPlaytestDriver implements GameRuntimeAdapter {
     }
   }
 
+  async #reload(state: PlaytestSession, signal?: AbortSignal): Promise<PlaytestSnapshot> {
+    signal?.throwIfAborted();
+    this.#assertLive(state);
+    const webContents = state.window.webContents;
+    const loaded = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => { cleanup(); reject(new Error("The game didn't finish loading within 30 seconds of the reload")); }, 30_000);
+      const finished = () => { cleanup(); resolve(); };
+      const failed = (_event: unknown, code: number, description: string, _url: string, isMainFrame: boolean) => {
+        if (!isMainFrame || code === -3) return;
+        cleanup();
+        reject(new Error(`The game failed to reload: ${description}`));
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        webContents.off("did-finish-load", finished);
+        webContents.off("did-fail-load", failed);
+      };
+      webContents.on("did-finish-load", finished);
+      webContents.on("did-fail-load", failed);
+    });
+    webContents.reload();
+    await loaded;
+    return this.#inspect(state, signal);
+  }
+
+  async #network(state: PlaytestSession, online: boolean, signal?: AbortSignal): Promise<PlaytestSnapshot> {
+    signal?.throwIfAborted();
+    this.#assertLive(state);
+    if (!state.proxy) throw new Error("This game session can't go off line: it was opened without network control");
+    state.proxy.setOnline(online);
+    return this.#inspect(state, signal);
+  }
+
   async #inspect(state: PlaytestSession, signal?: AbortSignal): Promise<PlaytestSnapshot> {
     signal?.throwIfAborted();
     this.#assertLive(state);
     const page = await state.window.webContents.executeJavaScript(PAGE_INSPECTION_SCRIPT, true) as Omit<PlaytestSnapshot, "sessionId" | "logs" | "failedRequests">;
-    // Content in child frames, such as the sandbox that runs Playable Nodes,
+    // Content in child frames, such as a game in an iframe,
     // is listed in window coordinates after the page's own.
     const elements = [...page.elements];
     const text = page.text ? [page.text] : [];
@@ -485,9 +548,10 @@ export class ElectronPlaytestDriver implements GameRuntimeAdapter {
     const state = this.#sessions.get(id);
     if (!state) return;
     clearTimeout(state.idleTimer);
+    state.proxy?.close();
     this.#sessions.delete(id);
     this.#publishWatchState();
-    // Whatever was being recorded still goes to the Library.
+    // Whatever was being recorded is still saved.
     this.recorder?.stop(recordingId(id));
     if (!state.window.isDestroyed()) {
       if (state.window.webContents.debugger.isAttached()) state.window.webContents.debugger.detach();
@@ -496,10 +560,10 @@ export class ElectronPlaytestDriver implements GameRuntimeAdapter {
     }
   }
 
-  async #recordStart(state: PlaytestSession, title = "Agent playtest"): Promise<PlaytestResult> {
+  async #recordStart(state: PlaytestSession, projectId: string, title = "Agent playtest"): Promise<PlaytestResult> {
     if (!this.recorder) throw new Error("Recording is not available in this environment");
     if (state.recording) throw new Error("This game session has already recorded; stop it first with recordStop");
-    const { outcome } = await this.recorder.start(recordingId(state.id), state.window.webContents, { title: title.slice(0, 120), maxSeconds: AGENT_RECORDING_MAX_SECONDS });
+    const { outcome } = await this.recorder.start(recordingId(state.id), state.window.webContents, { title: title.slice(0, 120), maxSeconds: AGENT_RECORDING_MAX_SECONDS, projectId });
     state.recording = outcome;
     // Asked for or not, a failure must not end the process; recordStop reports it.
     outcome.catch(() => undefined);

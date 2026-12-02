@@ -7,7 +7,7 @@
 import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { indexPluginPackage } from "./plugin-index.js";
+import { indexPluginPackage, pluginDisplayNameIssues } from "./plugin-index.js";
 import { PluginPackError, stagePublished } from "./plugin-pack.js";
 import { npmPackagePluginIds, PLUGIN_MANIFEST_PATH } from "../shared/plugins.js";
 import { PERSONAL_PUBLISHER } from "../shared/plugin-manifest.js";
@@ -25,6 +25,7 @@ export interface PluginComponentContract {
 }
 
 export interface PluginCheckOptions {
+  packing?: boolean;
   /** A major's component contract, its custom-elements.json. */
   components: (major: string) => Promise<PluginComponentContract>;
 }
@@ -121,7 +122,7 @@ export async function checkPlugin(root: string, options: PluginCheckOptions): Pr
   // Fields this app doesn't know are left out, not refused, so a typo would go unnoticed without these.
   const ignored = (indexed.ignored ?? []).map((issue): PluginCheckFinding => ({ level: "warning", file: PLUGIN_MANIFEST_PATH, message: `${issue.path} ${issue.message}` }));
   if (!indexed.ok) return [...indexed.issues.map((issue): PluginCheckFinding => ({ level: "error", message: `${issue.path} ${issue.message}`.trim() })), ...ignored];
-  const findings: PluginCheckFinding[] = [...ignored];
+  const findings: PluginCheckFinding[] = [...ignored, ...pluginDisplayNameIssues(indexed.entry).map(({ path, message }): PluginCheckFinding => ({ level: options.packing ? "error" : "warning", message: path + " " + message }))];
   const { manifest } = indexed.entry;
   if (!manifest.icon) findings.push({ level: "warning", file: PLUGIN_MANIFEST_PATH, message: "There is no icon, so the Plugins page shows the plugin's first letter: set \"icon\" to a square PNG, WebP or SVG in the package" });
   findings.push(...await npmFindings(root, indexed.entry.id, indexed.entry.version));
@@ -253,7 +254,7 @@ async function npmFindings(root: string, id: string, version: string): Promise<P
   const findings: PluginCheckFinding[] = [];
   const publisher = id.split("/")[0]!;
   // OhMyGame's own publisher is fine on npm, which only lets its organization publish to `@ohmygame`.
-  if (publisher === PERSONAL_PUBLISHER) findings.push({ level: "error", file: ".ohmygame-plugin/plugin.json", message: `The publisher ${publisher} is kept for OhMyGame, so a package can't use it; use your npm scope` });
+  if (publisher === PERSONAL_PUBLISHER) findings.push({ level: "error", file: ".ohmygame-plugin/plugin.json", message: `The publisher ${publisher} is kept for OhMyGame, so a package can't use it; use your GitHub name, lowercased` });
   const allowed = typeof pkg.name === "string" ? npmPackagePluginIds(pkg.name) : undefined;
   if (!allowed) findings.push({ level: "error", file: "package.json", message: `The package's name must be scoped by the plugin's publisher: @${id}` });
   else if (!allowed.includes(id)) findings.push({ level: "error", file: "package.json", message: `${String(pkg.name)} can only hold the plugin ${allowed.at(-1)}, not ${id}; name it @${id}` });

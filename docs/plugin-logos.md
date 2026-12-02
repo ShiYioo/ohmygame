@@ -12,13 +12,13 @@ Blender, Godot, TapTap Maker, Cocos Creator, WeChat Mini Games, Douyin Mini Game
 Unity, Unreal Engine, Aseprite, and Tiled include local logos. Each package keeps
 the source, upstream terms, and any preparation in
 `assets/NOTICE.md`. These notices travel with exported and imported packages.
-TapTap Maker currently uses the official TapTap app mark to identify the service.
+TapTap Maker uses the icon the TapTap Maker site serves.
 
 Game Studio and Web Game Studio use user-selected Streamline Ultimate color
 (CC BY 4.0) artwork: **Module Puzzle** and **Card Game Heart**, respectively.
 Original geometry, colors, and attribution are retained.
 
-Preinstalled npm packages own their artwork and notices in
+Preinstalled packages own their artwork and notices in
 [ohmygame-plugins](https://github.com/WhiteTowerAI/ohmygame-plugins/tree/main/plugins).
 The app locks the published tarball in `config/preinstalled-plugins.json` and
 preserves its files unchanged. Publish a new plugin version for asset changes;

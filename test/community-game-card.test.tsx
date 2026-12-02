@@ -86,8 +86,8 @@ describe("Community covers", () => {
     await render(games);
     expect(container.querySelectorAll("article")).toHaveLength(29);
     await act(async () =>
-      container
-        .querySelector<HTMLButtonElement>('[aria-label="Play Example 28"]')!
+      [...container.querySelectorAll<HTMLButtonElement>(".community-card-open")]
+        .find((button) => button.textContent === "Example 28")!
         .click(),
     );
     expect(onOpen).toHaveBeenLastCalledWith(games[28]);
@@ -179,6 +179,17 @@ describe("Community like identity", () => {
     expect(mocks.like).toHaveBeenCalledWith("game", undefined, false);
     expect(onStatsChange).toHaveBeenCalledWith("game", { viewCount: 4, likeCount: 1, liked: false });
     expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it("omits the comment count from the card and preserves it when liking", async () => {
+    mocks.like.mockResolvedValue({ viewCount: 4, likeCount: 1, liked: false });
+    const onStatsChange = vi.fn();
+    const commented = { ...game, stats: { ...game.stats!, commentCount: 7 } };
+    await act(async () => root.render(<GameTile game={commented} onOpen={vi.fn()} onStatsChange={onStatsChange} />));
+    const counts = container.querySelectorAll(".community-stats > *");
+    expect(Array.from(counts, count => count.textContent)).toEqual(["4", "2"]);
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Unlike Example"]')!.click());
+    expect(onStatsChange).toHaveBeenCalledWith("game", { viewCount: 4, likeCount: 1, liked: false, commentCount: 7 });
   });
 
   it("discards errors from the previous account and clears the liked display on sign-out", async () => {

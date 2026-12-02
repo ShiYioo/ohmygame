@@ -46,7 +46,7 @@ import {
   type RealtimeInput,
   type TurnCommand,
   type TurnCommandResult,
-} from "@ohmygame/sdk/protocol";
+} from "@ohmygame/game-sdk/protocol";
 import type { MultiplayerIdentity } from "./auth.js";
 import { nextTurn, tickMsOf } from "./game.js";
 import { describePlayerRange, finishMatch, type GameAdapter } from "./adapters.js";
@@ -59,7 +59,7 @@ import {
   type HostReply,
   type HostRequest,
   type HostViews,
-} from "@ohmygame/sdk/host";
+} from "@ohmygame/game-sdk/host";
 
 /** A player's auth in a room: who they are, and the protocol version the room speaks to them. */
 export interface RoomIdentity extends MultiplayerIdentity {
@@ -610,15 +610,13 @@ export class GameRoom extends Room {
       reject("invalid_command", "The command is invalid.");
       return;
     }
-    const previous = this.services.store.result(
-      this.roomId,
-      id,
-      value.commandId,
-    );
-    if (previous) {
-      client.send("command.result", previous);
-      return;
-    }
+    /** Sends the result this command already has, if any: a retry gets the first answer. */
+    const answered = () => {
+      const previous = this.services.store.result(this.roomId, id, value.commandId);
+      if (previous) client.send("command.result", previous);
+      return Boolean(previous);
+    };
+    if (answered()) return;
     if (value.expectedSequence !== this.record.snapshot.sequence) {
       reject("sequence_conflict", "The room state changed. Try again.");
       client.send("snapshot", this.snapshotFor(this.controls.get(client.sessionId)));
@@ -627,8 +625,10 @@ export class GameRoom extends Room {
     // Only closing the room needs no rules; the hosting player applies every other command.
     if (this.hosted && value.type !== "close") {
       const base = this.record.snapshot.state;
-      this.hostQueue = this.hostQueue.then(async () => {
+      this.queueHost(async () => {
         try {
+          // A copy that arrived while the first waited here passed the check above.
+          if (answered()) return;
           if (this.record.snapshot.sequence !== value.expectedSequence) {
             reject("sequence_conflict", "The room state changed. Try again.");
             return;
@@ -1200,7 +1200,8 @@ export class GameRoom extends Room {
       now >= this.record.snapshot.state.turnDeadline
     ) {
       if (this.hosted) {
-        if (this.hostTimeoutPending) return;
+        // The rules run on a player's page: with none connected, the turn waits for one to come back.
+        if (this.hostTimeoutPending || !this.hostAvailable()) return;
         this.hostTimeoutPending = true;
         this.hostTask({ kind: "timeout" }, "turn.changed", () => {
           this.hostTimeoutPending = false;
@@ -1336,6 +1337,15 @@ export class GameRoom extends Room {
     return this.hostSession ? this.clients.find((client) => client.sessionId === this.hostSession) : undefined;
   }
   /**
+   * Whether a player is on line to run the rules. A dropped connection stays among the
+   * clients while its seat waits for it, so this asks the seats.
+   */
+  private hostAvailable(): boolean {
+    return this.record.snapshot.state.players.some(
+      (player) => player.connected && this.clients.some((client) => this.controls.get(client.sessionId) === player.playerId),
+    );
+  }
+  /**
    * Chooses who runs the rules: the owner while connected, else the first connected seat.
    * A new host gets the room's full state; the old one is told to stop.
    */
@@ -1399,9 +1409,13 @@ export class GameRoom extends Room {
       (reply.views === undefined || isHostViews(reply.views));
     this.hostWaits.get(reply.requestId)?.(valid ? (reply as unknown as HostReply) : { requestId: reply.requestId, error: "The host sent an invalid answer." });
   }
+  /** Runs a task after those queued before it; one that fails must not stop the ones after it. */
+  private queueHost(task: () => Promise<void>): void {
+    this.hostQueue = this.hostQueue.then(task).catch((cause) => console.error("A request to the hosting player failed", cause));
+  }
   /** Runs a request that changes the game through the hosting player's rules, after any before it. */
   private hostTask(ask: HostAsk, type: MultiplayerEventType = "state.updated", done?: () => void): void {
-    this.hostQueue = this.hostQueue.then(async () => {
+    this.queueHost(async () => {
       try {
         const base = this.record.snapshot.state;
         const reply = await this.askHost(ask);
@@ -1419,7 +1433,7 @@ export class GameRoom extends Room {
   private hostStartRound(finished?: MultiplayerGameState): void {
     if (this.hostRoundPending) return;
     this.hostRoundPending = true;
-    this.hostQueue = this.hostQueue.then(async () => {
+    this.queueHost(async () => {
       try {
         const state = this.record.snapshot.state;
         if (state.phase === "playing" || state.phase === "closed" || !this.enoughPlayers(state)) return;

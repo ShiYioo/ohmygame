@@ -51,6 +51,40 @@ token, including local builds and fork PRs, generate no source maps.
 The R2 credentials belong only in GitHub Secrets. Do not include GitHub, R2,
 or code-signing credentials in the application or the public update bucket.
 
+### Explore examples
+
+The installer includes only `resources/examples/catalog.json` and its covers.
+When changing the pin, update `source` in that catalog, run
+`bun run prepare:examples`, and sync the example records and covers
+from `.runtime/examples/` into `resources/examples/`. Keep the bundled catalog
+at version 2. `bun run build:example-downloads` checks that the catalog and
+covers agree with the prepared examples and builds the separate ZIP downloads.
+
+The release workflow uploads the ZIPs under `desktop/examples-v1/<commit>/`
+on the official update feed before publishing the installers. Each ZIP is
+named by its SHA-256. The workflow publishes the manifest last, after checking
+that the ZIPs are available. Keep older pins online for installed versions.
+Run **Release desktop** with **Publish the pinned example downloads only** to
+make a new pin available to development checkouts before tagging a release.
+
+### Mirror for mainland China
+
+Downloads from R2 are slow in mainland China, so the workflow also uploads the
+Windows installer and macOS DMG to the release of the same tag in a public
+[CNB](https://cnb.cool) repository, and removes all but the newest three releases there. The
+website's `/download/*` links send visitors from China there once the installer
+is present, and to R2 otherwise. Updates still come from R2. The repository
+needs a commit for new release tags to point at; a README is enough.
+
+| Name                 | Kind     | Example                  | Purpose                                                         |
+| -------------------- | -------- | ------------------------ | --------------------------------------------------------------- |
+| `CNB_RELEASE_REPO`   | Variable | `whitetower.ai/ohmygame` | CNB repository that receives the installers; unset, no mirror   |
+| `CNB_RELEASE_BRANCH` | Variable | `main`                   | Branch new release tags point at; `main` when unset             |
+| `CNB_RELEASE_TOKEN`  | Secret   | —                        | CNB access token with only `repo-release:rw` on that repository |
+
+A failed upload leaves the release published; the website then sends everyone
+to R2 for that version.
+
 ## When the app checks
 
 A packaged build checks once after its main window opens, then every four hours,
@@ -89,6 +123,13 @@ stop until the app restarts, and the next launch offers anything newer. If the
 handoff fails, the download fails and can be retried or replaced. With
 automatic updates off, nothing is staged before Restart, and a newer release
 replaces the downloaded one as on Windows.
+
+On macOS, Restart closes the app while Squirrel.Mac puts the release in place,
+which can take about a minute, then reopens it; opening the app meanwhile
+cancels the install. While the restart is prepared, About and the sidebar say
+the app reopens by itself. A downloaded app that wasn't moved with Finder runs
+from a read-only copy macOS makes of it (App Translocation), which an update
+can't replace; About then says to move it to Applications.
 
 Development builds never reach the feed: `DesktopUpdater.check` reports the
 current version as installed unless `app.isPackaged`.
@@ -165,6 +206,8 @@ Pushing the tag starts `.github/workflows/release-desktop.yml`, which:
 4. Publishes the platform manifests and verifies them through the public URL.
 5. Creates a GitHub pre-release with the Windows installer and macOS DMG/ZIP,
    extracting the matching changelog section from the same tag as its description.
+6. Uploads the Windows installer and macOS DMG to the
+   [mirror for mainland China](#mirror-for-mainland-china), when it is configured.
 
 When it succeeds, `.github/workflows/release-plugin-packages.yml` publishes the
 plugin author packages if the release raised the plugin API; see
@@ -193,20 +236,26 @@ The Windows setup wizard lets users choose between a current-user or all-users
 installation and select the installation directory. Existing installations keep
 their recorded scope and directory during upgrades.
 
-Before installing or uninstalling, setup checks the installed executable's full
-path and requests a normal window close rather than force-killing it. The x86
-NSIS stub prefers native Windows PowerShell through `Sysnative` on x64 Windows.
-If PowerShell or CIM is unavailable, a name-only `tasklist` check is used;
-another copy with the same executable name can conservatively block setup.
-A failed check is reported separately from an application that is still running,
-with diagnostic output in the installation details. Retry after resolving the
-error, or cancel; silent setup exits without continuing if neither check works.
+Setup uses a bundled Win32 helper to check the installation path before changing
+files. It checks the old installation again before running its uninstaller. Setup
+asks the app to close normally and can clean up the bundled Node process left
+behind after the app exits. Forcing the app itself to close requires confirmation.
+Silent setup stops if it cannot verify that these processes have exited.
 
-Windows process-check regressions run in `test/desktop-installer-process.test.ts`.
-For additional installer and uninstaller smoke checks, set
-`OHMYGAME_TEST_MAKENSIS` to a local NSIS `makensis.exe` and run
-`bun run test -- test/desktop-installer-process.test.ts`. These checks compile
-small silent test installers; they do not install or uninstall the application.
+The error dialog gives the path to a diagnostic log (`OMG*.tmp` in `%TEMP%`,
+or in `%WINDIR%\Logs` when elevated). A compatible uninstaller running at the
+same privilege level adds the exact failed file and Win32 error to that log.
+Windows Restart Manager can report applications and services using the file.
+Setup leaves external processes running. The outer installer also queries a
+small, logged sample of known application files to cover legacy uninstallers
+that return an exit code without file details.
+
+Windows packaging requires Visual Studio Build Tools with the C++ workload and
+Windows SDK. For the installer and uninstaller smoke checks, run
+`bun run prepare:windows-installer`, set `OHMYGAME_TEST_MAKENSIS` to the
+electron-builder NSIS `makensis.exe`, and run
+`bun run test -- test/desktop-installer-process.test.ts`. The tests exercise
+isolated silent installers, real processes and a real file lock.
 
 For a local package build, export `DESKTOP_UPDATE_URL` before running
 `bun run package:mac` or `bun run package:win`. Development builds do not use
@@ -230,15 +279,6 @@ from the build machine's `node_modules`. Both the daemon and the external MCP
 launcher load their modules from that isolated copy. Dependencies imported by
 the daemon, including Mediabunny for audio validation, belong in `dependencies`
 even when the renderer also bundles them.
-
-`build:host` also generates `dist/story-web/resources.json`: the readable story
-runtime modules, with comments retained, and the bundled editor bridge. The
-desktop package includes this resource file. The built daemon reads it directly
-instead of asking esbuild to read modules inside `app.asar`; source development
-still generates the resources on demand. Stories keep their own editable runtime
-under `story/` and their existing manifest-based updates. The package hook checks
-the resource file against the build and, on native builds, exercises story
-creation, upgrading a legacy story, and serving the preview and editor bridge.
 
 ### Release notes
 

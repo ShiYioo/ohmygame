@@ -172,7 +172,7 @@ describe("renderer service recovery", () => {
         : url.includes("capabilities") ? { plugins: [], skills: [] } : []);
     }));
     await initializeRuntimeConnection();
-    await act(async () => root.render(<AuthProvider><Home onNavigate={() => {}} onCreate={() => {}} onOpen={() => {}} onOpenAssetCanvas={() => {}} /></AuthProvider>));
+    await act(async () => root.render(<AuthProvider><Home onNavigate={() => {}} onOpen={() => {}} /></AuthProvider>));
     expect(requests.filter((route) => route === "/projects")).toHaveLength(1);
   });
 
@@ -254,8 +254,12 @@ describe("renderer service recovery", () => {
         </AuthProvider>,
       ),
     );
-    const input = promptField(container);
-    await typePrompt("My unsent game idea", container);
+    // The idea is typed in the new game dialog, opened from a type card.
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>(".new-game-card")!.click(),
+    );
+    const input = promptField(document.body);
+    await typePrompt("My unsent game idea", document.body);
     await act(async () =>
       updateRuntimeConnection({
         status: "recovering",
@@ -264,8 +268,8 @@ describe("renderer service recovery", () => {
       }),
     );
     await act(async () => updateRuntimeConnection(ready(2)));
-    expect(promptField(container)).toBe(input);
-    expect(promptText(container)).toBe("My unsent game idea");
+    expect(promptField(document.body)).toBe(input);
+    expect(promptText(document.body)).toBe("My unsent game idea");
   });
 
   it("uses new credentials and rejects mutations while offline without replaying them", async () => {
@@ -373,6 +377,7 @@ describe("renderer service recovery", () => {
       }
       if (route === "/plugin-store/acme/test/configuration") return Response.json({ endpoint: { type: "text", value: null } });
       if (route === "/plugin-store/updates") return Response.json([]);
+      if (route === "/plugins/setup-sessions") return Response.json([]);
       return Response.json({ status: "ok" });
     }));
     await act(async () => root.render(<PluginsSettings pluginId="acme/test" onPluginChange={() => {}} onTryPlugin={async () => {}} />));
@@ -431,8 +436,8 @@ describe("renderer service recovery", () => {
         );
       }),
     );
-    const reset = vi.fn(async () => 0);
-    const unsubscribe = subscribeToProject("project", 50, {
+    const reset = vi.fn(async () => ({ cursor: 0 }));
+    const unsubscribe = subscribeToProject("project", { cursor: 50 }, {
       onEvent: (event) => received.push(event.id),
       onOpen: () => {},
       onError: () => {},
@@ -515,22 +520,25 @@ describe("pane and preview boundaries", () => {
     expect(container.querySelector("iframe")).toBe(frame);
     expect(new URL(frame.src).pathname).toBe("/");
     expect(container.querySelector(".preview-location-path")?.textContent).toBe("/scene-2?level=2#boss");
-    // The page picker leads the toolbar; reload sits with the actions on the right.
-    const controls = [...container.querySelector(".preview-controls")!.children];
-    expect(controls[0]!.className).toBe("preview-location");
-    expect(controls.findIndex((child) => child.getAttribute("aria-label") === "Reload preview")).toBe(controls.length - 2);
+    const controls = container.querySelector(".preview-controls")!;
+    expect(controls.firstElementChild?.className).toBe("preview-location");
+    const reload = controls.querySelector<HTMLButtonElement>('[aria-label="Reload preview"]')!;
+    expect(reload).not.toBeNull();
+    const more = controls.querySelector<HTMLButtonElement>('[aria-label="More"]')!;
+    const menuItem = (name: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((item) => item.textContent?.trim() === name);
+    await act(async () => more.click());
+    expect(menuItem("Reload preview")).toBeUndefined();
+    expect(menuItem("Restart preview service")).toBeDefined();
+    expect(menuItem("Preview logs")).toBeDefined();
     // The toolbar's browser page is a client of its own, so the editor keeps its reload stream.
-    await act(async () => (container.querySelector('[aria-label="More"]') as HTMLButtonElement).click());
-    // The game's More menu also opens the preview's logs.
-    expect([...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent?.trim())).toEqual(["Open in browser", "Restart preview service", "Preview logs"]);
-    await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((item) => item.textContent?.includes("Open in browser"))!.click());
+    await act(async () => menuItem("Open in browser")!.click());
     const page = new URL(String(open.mock.calls[0][0]));
     expect(`${page.pathname}?level=${page.searchParams.get("level")}${page.hash}`).toBe("/scene-2?level=2#boss");
     expect(page.searchParams.get("__ohmygame_view")).toBe("external");
     expect(page.searchParams.get("__ohmygame_client")).toMatch(/.+/);
     expect(page.searchParams.get("__ohmygame_client")).not.toBe(client);
     expect(openExternal).not.toHaveBeenCalled();
-    await act(async () => (container.querySelector('[aria-label="Reload preview"]') as HTMLButtonElement).click());
+    await act(async () => reload.click());
     expect(container.querySelector("iframe")).not.toBe(frame);
     const reloaded = new URL(container.querySelector("iframe")!.src);
     expect(reloaded.pathname).toBe("/scene-2");
@@ -652,5 +660,81 @@ describe("pane and preview boundaries", () => {
     );
     expect(container.querySelector(".preview-diagnostic")).toBeNull();
     expect(container.querySelector("iframe")).toBe(frame);
+  });
+
+  it("says a project from elsewhere waits for the person to start it", async () => {
+    Object.defineProperty(window, "ohMyGameDesktop", { configurable: true, value: undefined });
+    const { PreviewView } = await import("../src/renderer/coding-workspace.js");
+    const project = {
+      id: "project",
+      name: "Their game",
+      type: "web-game" as const,
+      updatedAt: new Date(0).toISOString(),
+      workspacePath: "/tmp/project",
+      origin: "imported" as const,
+      preview: { status: "stopped" as const },
+    };
+    const props = { project, reload: 0, revision: 0, viewport: "fit" as const };
+    await act(async () => root.render(createElement(PreviewView, props)));
+    expect(container.textContent).toContain("This project came from elsewhere, so it doesn't start by itself.");
+    await act(async () => root.render(createElement(PreviewView, { ...props, project: { ...project, engagedAt: new Date().toISOString() } })));
+    expect(container.textContent).not.toContain("came from elsewhere");
+  });
+});
+
+describe("game panel without a web build", () => {
+  it("shows a folder without a web project, a long error's first line, and plugins' ways to start the game", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    const { PreviewView } = await import("../src/renderer/coding-workspace.js");
+    const { PluginSlotsContext } = await import("../src/renderer/project-plugin-contributions.js");
+    const run = vi.fn(async () => undefined);
+    const command = { id: "acme/engine:run", plugin: "acme/engine", title: "Run in Engine", slots: [{ slot: "game.start" }], run: { native: "run" } };
+    const slots = { commands: [command], when: { values: {}, plugins: new Set(["acme/engine"]) }, run };
+    const project = { id: "project", name: "Game", type: "general" as const, updatedAt: new Date(0).toISOString(), workspacePath: "/tmp/project" };
+    const view = (preview: object, withSlots = true) => {
+      const element = createElement(PreviewView, { project: { ...project, preview } as never, url: undefined, reload: 0, revision: 0, viewport: "fit" as const, onRetry: () => {}, onSettings: () => {} });
+      return withSlots ? createElement(PluginSlotsContext.Provider, { value: slots as never }, element) : element;
+    };
+    await act(async () => root.render(view({ status: "waiting", error: "This folder has no package.json dev script that starts a preview server.", issue: "no-web-project" }, false)));
+    expect(container.textContent).toContain("No web game in this folder");
+    expect(container.textContent).not.toContain("package.json dev script that starts");
+    await act(async () => root.render(view({ status: "waiting", error: "This folder has no package.json dev script that starts a preview server.", issue: "no-web-project" })));
+    expect(container.textContent).toContain("Play it in its engine");
+    await act(async () => [...container.querySelectorAll("button")].find((button) => button.textContent === "Run in Engine")!.click());
+    expect(run).toHaveBeenCalledWith(command);
+    // A Web Game project has no web preview switch to turn off, so it shows the error as it is.
+    await act(async () => root.render(createElement(PreviewView, { project: { ...project, type: "web-game", preview: { status: "waiting", error: "This folder has no package.json dev script that starts a preview server.", issue: "no-web-project" } } as never, url: undefined, reload: 0, revision: 0, viewport: "fit" as const, onRetry: () => {}, onSettings: () => {} })));
+    expect(container.textContent).not.toContain("No web game in this folder");
+    expect(container.textContent).toContain("package.json dev script that starts");
+    await act(async () => root.render(view({ status: "error", error: "Godot's web export templates aren't installed.\nexport: line 1\nexport: line 2" })));
+    // A failed preview says so in a short title; the message reads under it, the build's output in the details.
+    expect(container.querySelector('[role="alert"] .ui-empty-title')?.textContent).toBe("The preview didn't start");
+    expect(container.querySelector('[role="alert"] .ui-empty-description')?.textContent).toBe("Godot's web export templates aren't installed.");
+    // The build's output is folded last, under the actions, so opening it moves nothing above.
+    expect(container.querySelector(".preview-status-panel > details:last-child")?.textContent).toContain("export: line 2");
+    // The engine's command joins Retry in one row; the logs and settings sit below as links.
+    expect([...container.querySelectorAll(".preview-recovery-actions button")].map((button) => button.textContent)).toEqual(["Retry preview", "Run in Engine"]);
+    expect([...container.querySelectorAll(".preview-recovery-links button")].map((button) => button.textContent)).toEqual(["Project settings"]);
+    // An engine's plugin the folder turned on, waiting to be allowed, is offered first; allowing it is what adds its commands.
+    const allow = vi.fn(async () => { throw new Error("Wait for the agent to finish first"); });
+    const waiting = { commands: [], when: { values: {}, plugins: new Set<string>() }, run, waiting: [{ id: "acme/unreal", displayName: "Unreal Engine" }], allow };
+    await act(async () => root.render(createElement(PluginSlotsContext.Provider, { value: waiting as never },
+      createElement(PreviewView, { project: { ...project, preview: { status: "waiting", error: "no package.json", issue: "no-web-project" } } as never, url: undefined, reload: 0, revision: 0, viewport: "fit" as const, onRetry: () => {}, onSettings: () => {} }))));
+    expect(container.textContent).toContain("Unreal Engine recognizes this project");
+    await act(async () => [...container.querySelectorAll("button")].find((button) => button.textContent === "Allow Unreal Engine")!.click());
+    expect(allow).toHaveBeenCalledWith("acme/unreal");
+    expect(container.querySelector(".game-start-error")?.textContent).toBe("Wait for the agent to finish first");
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  it("gives `when` the preview's status", async () => {
+    const { projectWhenContext } = await import("../src/renderer/project-plugin-contributions.js");
+    const { matchesWhen } = await import("../src/shared/plugin-when.js");
+    const context = projectWhenContext({ type: "general", preview: { status: "error" } }, []);
+    expect(matchesWhen("preview.status == 'error'", context)).toBe(true);
+    expect(matchesWhen("preview.status == 'error'", projectWhenContext({ type: "general" }, []))).toBe(false);
   });
 });
